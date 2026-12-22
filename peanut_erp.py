@@ -2,18 +2,23 @@
 """Groundnut ERP | Python 3.10+ | Run: python peanut_erp.py
 Database: peanut_erp.sqlite3 beside this file (or DB_PATH env var).
 """
-import sqlite3, os, secrets, hashlib, hmac, getpass, html, csv, io, time, sys, smtplib, re
+import sqlite3, os, secrets, hashlib, hmac, getpass, html, csv, io, time, sys, smtplib, re, ssl
 from email.message import EmailMessage
 from pathlib import Path
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlsplit, urlencode
+from urllib.parse import parse_qs, urlsplit, urlencode, unquote
 from http import cookies
+try: import pg8000.dbapi as pgdb
+except ImportError: pgdb=None
 
 DB=Path(os.environ.get('DB_PATH') or Path(__file__).resolve().with_name('peanut_erp.sqlite3'))
+DATABASE_URL=os.environ.get('DATABASE_URL','').strip()
 PORT=int(os.environ.get('PORT','8000'))
+DB_ERRORS=(sqlite3.Error,pgdb.Error) if pgdb else (sqlite3.Error,)
+INTEGRITY_ERRORS=(sqlite3.IntegrityError,pgdb.IntegrityError) if pgdb else (sqlite3.IntegrityError,)
 SESSIONS={}
 PRODUCTS={
     'shingdana':'Shingdana / शिंगदाना',
@@ -40,7 +45,72 @@ CREATE TABLE IF NOT EXISTS quotes(id INTEGER PRIMARY KEY AUTOINCREMENT, day TEXT
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, stamp TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, actor TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL);
 '''
 
+PG_SCHEMA='''
+CREATE TABLE IF NOT EXISTS users(name TEXT PRIMARY KEY, salt TEXT NOT NULL, hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('admin','staff')));
+CREATE TABLE IF NOT EXISTS lots(id SERIAL PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS purchases(id SERIAL PRIMARY KEY, lot INTEGER NOT NULL REFERENCES lots(id), day TEXT NOT NULL, supplier TEXT NOT NULL, material TEXT NOT NULL, grams BIGINT NOT NULL CHECK(grams>0), rate BIGINT NOT NULL, unit TEXT NOT NULL, base BIGINT NOT NULL, transport BIGINT NOT NULL, total BIGINT NOT NULL, actor TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS transfers(id SERIAL PRIMARY KEY, lot INTEGER NOT NULL REFERENCES lots(id), day TEXT NOT NULL, grams BIGINT NOT NULL CHECK(grams>0), machine TEXT NOT NULL, actor TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS production(id SERIAL PRIMARY KEY, transfer INTEGER NOT NULL UNIQUE REFERENCES transfers(id), day TEXT NOT NULL, shingdana BIGINT NOT NULL, fada BIGINT NOT NULL, kacchi_mungfali BIGINT NOT NULL DEFAULT 0, shells BIGINT NOT NULL, soil BIGINT NOT NULL, moisture BIGINT NOT NULL, waste BIGINT NOT NULL, expense BIGINT NOT NULL, stocked TEXT, actor TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sales(id SERIAL PRIMARY KEY, lot INTEGER NOT NULL REFERENCES lots(id), day TEXT NOT NULL, customer TEXT NOT NULL, phone TEXT NOT NULL DEFAULT '', email TEXT NOT NULL DEFAULT '', product TEXT NOT NULL CHECK(product IN ('shingdana','fada','kacchi_mungfali')), grams BIGINT NOT NULL CHECK(grams>0), rate BIGINT NOT NULL, total BIGINT NOT NULL, actor TEXT NOT NULL, initial_paid BIGINT NOT NULL, voided TEXT, reason TEXT);
+CREATE TABLE IF NOT EXISTS payments(id SERIAL PRIMARY KEY, day TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('purchase','sale')), ref INTEGER NOT NULL, amount BIGINT NOT NULL CHECK(amount>0), note TEXT NOT NULL, actor TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS quotes(id SERIAL PRIMARY KEY, day TEXT NOT NULL, lot INTEGER NOT NULL REFERENCES lots(id), source_purchase INTEGER REFERENCES purchases(id), customer TEXT NOT NULL, phone TEXT NOT NULL DEFAULT '', email TEXT NOT NULL DEFAULT '', product TEXT NOT NULL CHECK(product IN ('shingdana','fada','kacchi_mungfali')), grams BIGINT NOT NULL CHECK(grams>0), rate BIGINT NOT NULL, total BIGINT NOT NULL, notes TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'Draft', sent_at TEXT, actor TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS audit(id SERIAL PRIMARY KEY, stamp TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS'), actor TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL);
+'''
+
+class DictRow:
+    def __init__(self,cols,vals): self._cols=cols; self._vals=vals; self._map=dict(zip(cols,vals))
+    def __getitem__(self,k): return self._vals[k] if isinstance(k,int) else self._map[k]
+    def __iter__(self): return iter(self._vals)
+    def __len__(self): return len(self._vals)
+
+class PgCursor:
+    def __init__(self,cur,lastrowid=None): self._cur=cur; self.lastrowid=lastrowid
+    @property
+    def description(self): return self._cur.description
+    def _wrap(self,row):
+        if row is None: return None
+        cols=[d[0] for d in self._cur.description]
+        return DictRow(cols,row)
+    def fetchone(self): return self._wrap(self._cur.fetchone())
+    def fetchall(self):
+        cols=[d[0] for d in self._cur.description]
+        return [DictRow(cols,r) for r in self._cur.fetchall()]
+
+class PgConn:
+    def __init__(self,raw): self.raw=raw
+    def __enter__(self): return self
+    def __exit__(self,exc_type,exc,tb):
+        try:
+            if exc_type: self.raw.rollback()
+            else: self.raw.commit()
+        finally: self.raw.close()
+    def execute(self,sql,args=()):
+        s=sql.strip()
+        if s.upper()=='BEGIN IMMEDIATE':
+            cur=self.raw.cursor(); cur.execute('BEGIN'); return PgCursor(cur)
+        pg_sql=sql.replace('?','%s')
+        upper=s.upper()
+        is_ins_id=upper.startswith('INSERT INTO ') and not upper.startswith('INSERT INTO USERS') and 'RETURNING' not in upper
+        if is_ins_id: pg_sql+=' RETURNING id'
+        cur=self.raw.cursor()
+        cur.execute(pg_sql,tuple(args))
+        lid=cur.fetchone()[0] if is_ins_id else None
+        return PgCursor(cur,lid)
+    def executescript(self,script):
+        cur=self.raw.cursor()
+        for stmt in script.split(';'):
+            if stmt.strip(): cur.execute(stmt)
+
 def connect():
+    if DATABASE_URL:
+        if not pgdb: raise RuntimeError('pg8000 is required when DATABASE_URL is set.')
+        u=urlsplit(DATABASE_URL)
+        q=parse_qs(u.query)
+        sslmode=q.get('sslmode',[''])[0].lower()
+        host=u.hostname or 'localhost'
+        use_ssl=sslmode!='disable' and (sslmode in ('require','verify-ca','verify-full','prefer') or host not in ('localhost','127.0.0.1'))
+        ctx=ssl.create_default_context() if use_ssl else None
+        return PgConn(pgdb.connect(user=unquote(u.username or ''),password=unquote(u.password or ''),host=host,port=u.port or 5432,database=u.path.lstrip('/'),ssl_context=ctx,timeout=15))
     c=sqlite3.connect(DB, timeout=15); c.row_factory=sqlite3.Row; c.execute('PRAGMA foreign_keys=ON'); return c
 
 def password_hash(p,s): return hashlib.pbkdf2_hmac('sha256',p.encode(),bytes.fromhex(s),310000).hex()
@@ -66,8 +136,11 @@ def migrate(c):
 
 def init():
     with connect() as c:
-        c.executescript(SCHEMA)
-        migrate(c)
+        if DATABASE_URL:
+            c.executescript(PG_SCHEMA)
+        else:
+            c.executescript(SCHEMA)
+            migrate(c)
         if not c.execute('SELECT 1 FROM users').fetchone():
             env_pw=os.environ.get('ADMIN_PASSWORD','')
             if env_pw:
@@ -82,7 +155,10 @@ def init():
                 print('Passwords must match and contain at least 10 characters.')
             add_user(c,'admin',p,'admin')
 
-def scalar(c,q,args=()): return c.execute(q,args).fetchone()[0] or 0
+def scalar(c,q,args=()):
+    v=c.execute(q,args).fetchone()[0]
+    if v is None: return 0
+    return int(v) if isinstance(v,Decimal) else v
 def rows(c,q,args=()): return c.execute(q,args).fetchall()
 def lotno(i): return f'LOT-{i:03d}'
 def inv(i): return f'SALE-{i:03d}'
@@ -696,7 +772,7 @@ class Handler(BaseHTTPRequestHandler):
                 if page=='quote': return self.output(layout('Quote',quote_view(c,int(get(q,'id'))),s,s['csrf']))
                 if page not in NAV: return self.output('Not found',404)
                 self.output(layout(page,render(c,page,s,s['csrf'],q),s,s['csrf'],get(q,'msg'),get(q,'error')=='1'))
-        except (ValueError,sqlite3.Error) as e: self.output(layout('dashboard',panel('Error',esc(e)),s,s['csrf']),400)
+        except (ValueError,*DB_ERRORS) as e: self.output(layout('dashboard',panel('Error',esc(e)),s,s['csrf']),400)
     def do_POST(self):
         u=urlsplit(self.path); token,s=self.session()
         try:
@@ -721,14 +797,14 @@ class Handler(BaseHTTPRequestHandler):
                 with connect() as c:
                     c.execute('BEGIN IMMEDIATE'); msg=action(c,f,s)
                 return self.redirect('/'+dest+'?'+urlencode({'msg':msg}))
-            except (ValueError,sqlite3.IntegrityError,OverflowError,OSError,smtplib.SMTPException) as e:
+            except (ValueError,*INTEGRITY_ERRORS,OverflowError,OSError,smtplib.SMTPException) as e:
                 return self.redirect('/'+dest+'?'+urlencode({'msg':str(e),'error':'1'}))
         except (ValueError,UnicodeError,cookies.CookieError): return self.output('Invalid request',400)
 
 if __name__=='__main__':
     init()
     print(f'Groundnut ERP running on 0.0.0.0:{PORT}',flush=True)
-    print('Database:',DB,flush=True)
+    print('Database:',('PostgreSQL (DATABASE_URL)' if DATABASE_URL else DB),flush=True)
     print('Press Ctrl+C to stop. Keep this terminal open.',flush=True)
     try: ThreadingHTTPServer(('0.0.0.0', PORT), Handler).serve_forever()
     except KeyboardInterrupt: print('\nStopped.')
