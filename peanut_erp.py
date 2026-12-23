@@ -2,7 +2,7 @@
 """Groundnut ERP | Python 3.10+ | Run: python peanut_erp.py
 Database: PostgreSQL via DATABASE_URL env var, or SQLite (peanut_erp.sqlite3 / DB_PATH).
 """
-import sqlite3, os, secrets, hashlib, hmac, getpass, html, csv, io, time, sys, smtplib, re, ssl
+import sqlite3, os, secrets, hashlib, hmac, getpass, html, csv, io, time, sys, smtplib, re, ssl, queue
 from email.message import EmailMessage
 from pathlib import Path
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -77,14 +77,25 @@ class PgCursor:
         cols=[d[0] for d in self._cur.description]
         return [DictRow(cols,r) for r in self._cur.fetchall()]
 
+_PG_POOL=queue.LifoQueue(maxsize=6)
+
 class PgConn:
-    def __init__(self,raw): self.raw=raw
+    def __init__(self,raw): self.raw=raw; self._broken=False
     def __enter__(self): return self
     def __exit__(self,exc_type,exc,tb):
         try:
-            if exc_type: self.raw.rollback()
-            else: self.raw.commit()
-        finally: self.raw.close()
+            if exc_type or self._broken:
+                try: self.raw.rollback()
+                except Exception: pass
+                try: self.raw.close()
+                except Exception: pass
+            else:
+                self.raw.commit()
+                try: _PG_POOL.put_nowait(self.raw)
+                except queue.Full: self.raw.close()
+        except Exception:
+            try: self.raw.close()
+            except Exception: pass
     def execute(self,sql,args=()):
         s=sql.strip()
         if s.upper()=='BEGIN IMMEDIATE':
@@ -93,25 +104,39 @@ class PgConn:
         upper=s.upper()
         is_ins_id=upper.startswith('INSERT INTO ') and not upper.startswith('INSERT INTO USERS') and 'RETURNING' not in upper
         if is_ins_id and not upper.startswith('INSERT INTO LOTS(ID)'): pg_sql+=' RETURNING id'
-        cur=self.raw.cursor()
-        cur.execute(pg_sql,tuple(args))
-        lid=cur.fetchone()[0] if (is_ins_id and not upper.startswith('INSERT INTO LOTS(ID)')) else None
-        return PgCursor(cur,lid)
+        try:
+            cur=self.raw.cursor()
+            cur.execute(pg_sql,tuple(args))
+            lid=cur.fetchone()[0] if (is_ins_id and not upper.startswith('INSERT INTO LOTS(ID)')) else None
+            return PgCursor(cur,lid)
+        except Exception:
+            self._broken=True; raise
     def executescript(self,script):
         cur=self.raw.cursor()
         for stmt in script.split(';'):
             if stmt.strip(): cur.execute(stmt)
 
+def _new_pg_raw():
+    u=urlsplit(DATABASE_URL)
+    q=parse_qs(u.query)
+    sslmode=q.get('sslmode',[''])[0].lower()
+    host=u.hostname or 'localhost'
+    use_ssl=sslmode!='disable' and (sslmode in ('require','verify-ca','verify-full','prefer') or host not in ('localhost','127.0.0.1'))
+    ctx=ssl.create_default_context() if use_ssl else None
+    return pgdb.connect(user=unquote(u.username or ''),password=unquote(u.password or ''),host=host,port=u.port or 5432,database=u.path.lstrip('/'),ssl_context=ctx,timeout=15)
+
 def connect():
     if DATABASE_URL:
         if not pgdb: raise RuntimeError('pg8000 is required when DATABASE_URL is set.')
-        u=urlsplit(DATABASE_URL)
-        q=parse_qs(u.query)
-        sslmode=q.get('sslmode',[''])[0].lower()
-        host=u.hostname or 'localhost'
-        use_ssl=sslmode!='disable' and (sslmode in ('require','verify-ca','verify-full','prefer') or host not in ('localhost','127.0.0.1'))
-        ctx=ssl.create_default_context() if use_ssl else None
-        return PgConn(pgdb.connect(user=unquote(u.username or ''),password=unquote(u.password or ''),host=host,port=u.port or 5432,database=u.path.lstrip('/'),ssl_context=ctx,timeout=15))
+        while True:
+            try: raw_c=_PG_POOL.get_nowait()
+            except queue.Empty: return PgConn(_new_pg_raw())
+            try:
+                cur=raw_c.cursor(); cur.execute('SELECT 1'); raw_c.commit()
+                return PgConn(raw_c)
+            except Exception:
+                try: raw_c.close()
+                except Exception: pass
     c=sqlite3.connect(DB, timeout=15); c.row_factory=sqlite3.Row; c.execute('PRAGMA foreign_keys=ON'); return c
 
 def password_hash(p,s): return hashlib.pbkdf2_hmac('sha256',p.encode(),bytes.fromhex(s),310000).hex()
@@ -185,6 +210,26 @@ def produced(c,l,p):
 def sold(c,l,p): return scalar(c,'SELECT SUM(grams) FROM sales WHERE lot=? AND product=? AND voided IS NULL',(l,p))
 def available(c,l,p): return produced(c,l,p)-sold(c,l,p)
 def paid(c,k,i): return scalar(c,'SELECT SUM(amount) FROM payments WHERE kind=? AND ref=?',(k,i))
+def _as_int(v): return int(v) if isinstance(v,Decimal) else (v or 0)
+def paid_map(c,k):
+    return {r[0]:_as_int(r[1]) for r in rows(c,'SELECT ref,SUM(amount) FROM payments WHERE kind=? GROUP BY ref',(k,))}
+def load_summary(c):
+    lots=[r[0] for r in rows(c,'SELECT id FROM lots ORDER BY id')]
+    pur_g={}; pur_cost={}
+    for r in rows(c,'SELECT lot,SUM(grams),SUM(total) FROM purchases GROUP BY lot'):
+        pur_g[r[0]]=_as_int(r[1]); pur_cost[r[0]]=_as_int(r[2])
+    tr_g={r[0]:_as_int(r[1]) for r in rows(c,'SELECT lot,SUM(grams) FROM transfers GROUP BY lot')}
+    wip_g={r[0]:_as_int(r[1]) for r in rows(c,'SELECT t.lot,SUM(t.grams) FROM transfers t LEFT JOIN production p ON p.transfer=t.id WHERE p.id IS NULL GROUP BY t.lot')}
+    pend_g={r[0]:_as_int(r[1]) for r in rows(c,'SELECT t.lot,SUM(t.grams) FROM transfers t JOIN production p ON p.transfer=t.id WHERE p.stocked IS NULL GROUP BY t.lot')}
+    exp_map={r[0]:_as_int(r[1]) for r in rows(c,'SELECT t.lot,SUM(p.expense) FROM production p JOIN transfers t ON t.id=p.transfer GROUP BY t.lot')}
+    prod_map={}
+    for r in rows(c,'SELECT t.lot,SUM(p.shingdana),SUM(p.fada),SUM(p.kacchi_mungfali) FROM production p JOIN transfers t ON t.id=p.transfer WHERE p.stocked IS NOT NULL GROUP BY t.lot'):
+        prod_map[r[0]]={'shingdana':_as_int(r[1]),'fada':_as_int(r[2]),'kacchi_mungfali':_as_int(r[3])}
+    sold_map={}; rev_map={}
+    for r in rows(c,'SELECT lot,product,SUM(grams),SUM(total) FROM sales WHERE voided IS NULL GROUP BY lot,product'):
+        sold_map.setdefault(r[0],{})[r[1]]=_as_int(r[2])
+        rev_map[r[0]]=rev_map.get(r[0],0)+_as_int(r[3])
+    return {'lots':lots,'pur_g':pur_g,'pur_cost':pur_cost,'tr_g':tr_g,'wip_g':wip_g,'pend_g':pend_g,'exp':exp_map,'prod':prod_map,'sold':sold_map,'rev':rev_map}
 def audit(c,a,action,detail): c.execute('INSERT INTO audit(actor,action,detail) VALUES(?,?,?)',(a,action,detail))
 def dec(v):
     try: d=Decimal(v)
@@ -585,14 +630,15 @@ def totals_bar(items):
 
 def purchase_table(c,user,fp):
     recs=apply_filters(purchase_rows(c),fp,party_keys=('supplier','material'))
+    pm=paid_map(c,'purchase')
     tot_g=sum(r['grams'] for r in recs); tot_base=sum(r['base'] for r in recs); tot_tr=sum(r['transport'] for r in recs)
-    tot_amt=sum(r['total'] for r in recs); tot_paid=sum(paid(c,'purchase',r['id']) for r in recs); tot_due=tot_amt-tot_paid
+    tot_amt=sum(r['total'] for r in recs); tot_paid=sum(pm.get(r['id'],0) for r in recs); tot_due=tot_amt-tot_paid
     page_recs,p,pages,total=paginate(recs,fp['p'])
     headers=['Purchase','Date','Lot','Supplier','Material','Weight','Rate','Material cost','Transport','Total','Paid','Due']
     if user['role']=='admin': headers.append('Actions')
     data=[]
     for r in page_recs:
-        p_amt=paid(c,'purchase',r['id'])
+        p_amt=pm.get(r['id'],0)
         row=[purchase_no(r['id']),r['day'],lotno(r['lot']),esc(r['supplier']),esc(r['material']),qty(r['grams']),money(r['rate'])+'/'+r['unit'],money(r['base']),money(r['transport']),money(r['total']),money(p_amt),due(r['total']-p_amt)]
         if user['role']=='admin': row.append(edit_btn('purchase',r['id']))
         data.append(row)
@@ -602,8 +648,13 @@ def purchase_table(c,user,fp):
     tbar=totals_bar([('Records',total),('Total Qty',qty(tot_g)),('Material Cost',money(tot_base)),('Transport',money(tot_tr)),('Total Amount',money(tot_amt)),('Paid',money(tot_paid)),('Due',money(tot_due))])
     return bar+tbar+table(headers,data,f_row)+pager_html('purchase',fp,p,pages,total)
 
-def stock_table(c,fp=None):
-    all_rows=[[l,p,produced(c,l,p),sold(c,l,p),available(c,l,p)] for l in all_lots(c) for p in PROD_COLS if produced(c,l,p) or sold(c,l,p)]
+def stock_table(c,fp=None,sm=None):
+    sm=sm or load_summary(c)
+    all_rows=[]
+    for l in sm['lots']:
+        for p in PROD_COLS:
+            pr=sm['prod'].get(l,{}).get(p,0); sl=sm['sold'].get(l,{}).get(p,0)
+            if pr or sl: all_rows.append([l,p,pr,sl,pr-sl])
     if fp:
         all_rows=[r for r in all_rows if (not fp['f_lot'] or str(r[0])==fp['f_lot']) and (not fp['f_product'] or r[1]==fp['f_product'])]
     tot_rec=sum(r[2] for r in all_rows); tot_sol=sum(r[3] for r in all_rows); tot_av=sum(r[4] for r in all_rows)
@@ -613,13 +664,14 @@ def stock_table(c,fp=None):
 
 def sales_table(c,user,csrf,fp):
     recs=apply_filters(sales_rows(c),fp,party_keys=('customer','phone','email'),prod_key='product')
+    pm=paid_map(c,'sale')
     active=[r for r in recs if not r['voided']]
     tot_g=sum(r['grams'] for r in active); tot_amt=sum(r['total'] for r in active)
-    tot_paid=sum(paid(c,'sale',r['id']) for r in active); tot_bal=tot_amt-tot_paid
+    tot_paid=sum(pm.get(r['id'],0) for r in active); tot_bal=tot_amt-tot_paid
     page_recs,p,pages,total=paginate(recs,fp['p'])
     data=[]
     for r in page_recs:
-        i=r['id']; pd=paid(c,'sale',i)
+        i=r['id']; pd=pm.get(i,0)
         contact=esc(r['phone'] or '-')+(f'<br><small>{esc(r["email"])}</small>' if r['email'] else '')
         controls=[f'<a class="btn secondary" href="/invoice?id={i}">Invoice</a>']
         if user['role']=='admin' and not r['voided']:
@@ -634,20 +686,20 @@ def sales_table(c,user,csrf,fp):
 
 def ledger(c,k):
     rec=purchase_rows(c) if k=='purchase' else [r for r in sales_rows(c) if not r['voided']]; name='supplier' if k=='purchase' else 'customer'; agg={}
+    pm=paid_map(c,k)
     for r in rec:
-        a=agg.setdefault(r[name],[0,0]); a[0]+=r['total']; a[1]+=paid(c,k,r['id'])
+        a=agg.setdefault(r[name],[0,0]); a[0]+=r['total']; a[1]+=pm.get(r['id'],0)
     tot_a=sum(v[0] for v in agg.values()); tot_p=sum(v[1] for v in agg.values())
-    f_row=['Total','',money(tot_p),due(tot_a-tot_p)]
-    f_row[1]=money(tot_a)
-    return rec,table([name.title(),'Total','Paid / received','Outstanding'],[[esc(n),money(v[0]),money(v[1]),due(v[0]-v[1])] for n,v in sorted(agg.items())],f_row)
+    f_row=['Total',money(tot_a),money(tot_p),due(tot_a-tot_p)]
+    return rec,pm,table([name.title(),'Total','Paid / received','Outstanding'],[[esc(n),money(v[0]),money(v[1]),due(v[0]-v[1])] for n,v in sorted(agg.items())],f_row)
 
-def report_rows(c):
-    out=[]
-    for l in all_lots(c):
-        cost=scalar(c,'SELECT SUM(total) FROM purchases WHERE lot=?',(l,))
-        exp=scalar(c,'SELECT SUM(p.expense) FROM production p JOIN transfers t ON t.id=p.transfer WHERE t.lot=?',(l,))
-        rev=scalar(c,'SELECT SUM(total) FROM sales WHERE lot=? AND voided IS NULL',(l,))
-        remaining=raw(c,l)+wip(c,l)+pending(c,l)+sum(available(c,l,p) for p in PROD_COLS)
+def report_rows(c,sm=None):
+    sm=sm or load_summary(c); out=[]
+    for l in sm['lots']:
+        cost=sm['pur_cost'].get(l,0); exp=sm['exp'].get(l,0); rev=sm['rev'].get(l,0)
+        rem_raw=sm['pur_g'].get(l,0)-sm['tr_g'].get(l,0)
+        rem_av=sum(sm['prod'].get(l,{}).get(p,0)-sm['sold'].get(l,{}).get(p,0) for p in PROD_COLS)
+        remaining=rem_raw+sm['wip_g'].get(l,0)+sm['pend_g'].get(l,0)+rem_av
         out.append((l,cost,exp,rev,remaining,rev-cost-exp))
     return out
 
@@ -656,11 +708,16 @@ def render(c,page,user,csrf,q=None):
     fp=filter_params(q)
     edit_id=int(get(q,'edit')) if is_admin and get(q,'edit').isdigit() else None
     if page=='dashboard':
-        pur=sum(r['total'] for r in purchase_rows(c)); pay=sum(paid(c,'purchase',r['id']) for r in purchase_rows(c)); sr=[r for r in sales_rows(c) if not r['voided']]; rev=sum(r['total'] for r in sr); rec=sum(paid(c,'sale',r['id']) for r in sr)
-        metrics=[('Raw stock',qty(sum(raw(c,l) for l in ls))),('In production',qty(sum(wip(c,l)+pending(c,l) for l in ls))),('Shingdana ready',qty(sum(available(c,l,'shingdana') for l in ls))),('Fada ready',qty(sum(available(c,l,'fada') for l in ls))),('Small peanuts ready',qty(sum(available(c,l,'kacchi_mungfali') for l in ls))),('Total purchases',money(pur)),('Total sales',money(rev)),('Supplier payable',money(pur-pay)),('Customer receivable',money(rev-rec))]
+        sm=load_summary(c); ls=sm['lots']
+        pur=sum(sm['pur_cost'].values()); pay=sum(paid_map(c,'purchase').values())
+        rev=sum(sm['rev'].values()); rec=sum(paid_map(c,'sale').values())
+        raw_tot=sum(sm['pur_g'].get(l,0)-sm['tr_g'].get(l,0) for l in ls)
+        inprod_tot=sum(sm['wip_g'].get(l,0)+sm['pend_g'].get(l,0) for l in ls)
+        av={p:sum(sm['prod'].get(l,{}).get(p,0)-sm['sold'].get(l,{}).get(p,0) for l in ls) for p in PROD_COLS}
+        metrics=[('Raw stock',qty(raw_tot)),('In production',qty(inprod_tot)),('Shingdana ready',qty(av['shingdana'])),('Fada ready',qty(av['fada'])),('Small peanuts ready',qty(av['kacchi_mungfali'])),('Total purchases',money(pur)),('Total sales',money(rev)),('Supplier payable',money(pur-pay)),('Customer receivable',money(rev-rec))]
         body='<div class="metrics">'+''.join(metric(k,v) for k,v in metrics)+'</div>'
         body+=panel('Quick actions','<div class="actions"><a class="btn" href="/purchase">+ New purchase</a><a class="btn" href="/raw">Shift to production</a><a class="btn" href="/sales">+ New sale</a><a class="btn" href="/quotes">Quotes</a><a class="btn secondary" href="/export?name=dashboard_pdf">Download PDF</a></div>')
-        body+=panel('Finished goods by lot',filter_bar(c,'dashboard',fp,show_dates=False,show_product=True)+stock_table(c,fp))
+        body+=panel('Finished goods by lot',filter_bar(c,'dashboard',fp,show_dates=False,show_product=True)+stock_table(c,fp,sm))
     elif page=='purchase':
         if edit_id:
             r=select_record(c,'purchases',edit_id)
@@ -671,13 +728,15 @@ def render(c,page,user,csrf,q=None):
         if edit_id:
             r=select_record(c,'transfers',edit_id)
             body+=panel('Edit '+batch(r['id']),form('edit_transfer',csrf,hidden('id',r['id'])+dt(r['day'])+weight('Weight (QTL)',qtl_str(r['grams']))+field('machine','Machine / shift','text',r['machine'])+'<a class="btn secondary" href="/raw">Cancel</a>','Save changes'))
+        sm=load_summary(c); ls=sm['lots']
         data=[]; tot_g=tot_used=0
         for l in ls:
             if fp['f_lot'] and str(l)!=fp['f_lot']: continue
-            g=scalar(c,'SELECT SUM(grams) FROM purchases WHERE lot=?',(l,)); used=g-raw(c,l)
+            g=sm['pur_g'].get(l,0); used=sm['tr_g'].get(l,0)
             tot_g+=g; tot_used+=used
             data.append([lotno(l),qty(g),qty(used),status(qty(g-used)),f'<div class="bar"><i style="width:{100*used/g if g else 0:.1f}%"></i></div>'])
-        body+=panel('Shift to production / प्रोडक्शन में भेजें',form('transfer',csrf,dt()+sel('lot','Available raw lot',[(l,lotno(l)+' · '+qty(raw(c,l)),'') for l in ls if raw(c,l)>0])+weight()+field('machine','Machine / shift'),'Shift to production'))+panel('Raw material register',table(['Lot','Purchased','Shifted','Remaining','Processed share'],data,['Total',qty(tot_g),qty(tot_used),status(qty(tot_g-tot_used)),'']))
+        raw_opts=[(l,lotno(l)+' · '+qty(sm['pur_g'].get(l,0)-sm['tr_g'].get(l,0)),'') for l in ls if sm['pur_g'].get(l,0)-sm['tr_g'].get(l,0)>0]
+        body+=panel('Shift to production / प्रोडक्शन में भेजें',form('transfer',csrf,dt()+sel('lot','Available raw lot',raw_opts)+weight()+field('machine','Machine / shift'),'Shift to production'))+panel('Raw material register',table(['Lot','Purchased','Shifted','Remaining','Processed share'],data,['Total',qty(tot_g),qty(tot_used),status(qty(tot_g-tot_used)),'']))
         trs=apply_filters(rows(c,'SELECT * FROM transfers ORDER BY id DESC'),fp,party_keys=('machine',))
         tot_tr=sum(tr['grams'] for tr in trs)
         page_trs,p,pages,total=paginate(trs,fp['p'])
@@ -715,13 +774,17 @@ def render(c,page,user,csrf,q=None):
         tbar=totals_bar([('Batches',total),('Input',qty(sums['grams'])),('Shingdana',qty(sums['shingdana'])),('Fada',qty(sums['fada'])),('Small peanuts',qty(sums['kacchi_mungfali'])),('Expense',money(sums['expense']))])
         body+=panel('Production history',filter_bar(c,'production',fp,party_label='Machine / shift')+tbar+table(['Batch','Lot','Date','Machine','Input','Shingdana','Fada','Small peanuts','Shells','Soil','Moisture','Waste','Expense','Status / action'],data,f_row)+pager_html('production',fp,p,pages,total))
     elif page=='stock':
-        body='<div class="metrics">'+''.join(metric(PRODUCTS[p],qty(sum(available(c,l,p) for l in ls))) for p in PROD_COLS)+'</div>'+panel('Lot-wise finished goods register',filter_bar(c,'stock',fp,show_dates=False,show_product=True)+stock_table(c,fp))+'<div class="actions"><a class="btn" href="/sales">Create sale</a><a class="btn secondary" href="/quotes">Create quote</a></div>'
+        sm=load_summary(c); ls=sm['lots']
+        av={p:sum(sm['prod'].get(l,{}).get(p,0)-sm['sold'].get(l,{}).get(p,0) for l in ls) for p in PROD_COLS}
+        body='<div class="metrics">'+''.join(metric(PRODUCTS[p],qty(av[p])) for p in PROD_COLS)+'</div>'+panel('Lot-wise finished goods register',filter_bar(c,'stock',fp,show_dates=False,show_product=True)+stock_table(c,fp,sm))+'<div class="actions"><a class="btn" href="/sales">Create sale</a><a class="btn secondary" href="/quotes">Create quote</a></div>'
     elif page=='sales':
+        sm=load_summary(c); ls=sm['lots']
         if edit_id:
             r=select_record(c,'sales',edit_id)
             if not r['voided']:
                 body+=panel('Edit '+inv(r['id']),form('edit_sale',csrf,hidden('id',r['id'])+dt(r['day'])+field('customer','Customer name','text',r['customer'])+phone_field(r['phone'])+field('email','Customer email (optional)','email',r['email'],req=False)+sel('product','Product',[(p,n,'') for p,n in PRODUCTS.items()],r['product'])+weight('Sold quantity (QTL)',qtl_str(r['grams']))+field('rate','Sale rate (₹ per KG)','number',rupees_str(r['rate']))+'<a class="btn secondary" href="/sales">Cancel</a>','Save changes'))
-        opts=[(l,lotno(l)+' · Shingdana '+qty(available(c,l,'shingdana'))+' · Fada '+qty(available(c,l,'fada'))+' · Small '+qty(available(c,l,'kacchi_mungfali')),' '.join(f'data-{p}="{available(c,l,p)/100000}"' for p in PROD_COLS)) for l in ls if any(available(c,l,p)>0 for p in PROD_COLS)]
+        def av_lp(l,p): return sm['prod'].get(l,{}).get(p,0)-sm['sold'].get(l,{}).get(p,0)
+        opts=[(l,lotno(l)+' · Shingdana '+qty(av_lp(l,'shingdana'))+' · Fada '+qty(av_lp(l,'fada'))+' · Small '+qty(av_lp(l,'kacchi_mungfali')),' '.join(f'data-{p}="{av_lp(l,p)/100000}"' for p in PROD_COLS)) for l in ls if any(av_lp(l,p)>0 for p in PROD_COLS)]
         body+=panel('New sale / नई बिक्री',form('sale',csrf,dt()+field('customer','Customer name')+phone_field()+field('email','Customer email (optional)','email','',req=False)+sel('lot','Lot number',opts)+sel('product','Product',[(p,n,'') for p,n in PRODUCTS.items()])+weight('Sold quantity (QTL)')+field('rate','Sale rate (₹ per KG)','number')+payment_field()+'<div class="summary"></div>','Save sale','sale'))+panel('Sales history',sales_table(c,user,csrf,fp))
     elif page=='quotes':
         if edit_id:
@@ -747,7 +810,7 @@ def render(c,page,user,csrf,q=None):
             r=select_record(c,'payments',edit_id)
             body+=panel(f'Edit payment #{r["id"]}',form('edit_payment',csrf,hidden('id',r['id'])+dt(r['day'])+field('amount','Payment (₹)','number',rupees_str(r['amount']))+field('note','Payment method / reference','text',r['note'])+'<a class="btn secondary" href="/ledger">Cancel</a>','Save changes'))
         for k,title in [('purchase','Supplier payments / देनदारी'),('sale','Customer receipts / लेनदारी')]:
-            rs,t=ledger(c,k); opts=[(r['id'],(purchase_no(r['id']) if k=='purchase' else inv(r['id']))+' · '+r['supplier' if k=='purchase' else 'customer']+' · Due '+money(r['total']-paid(c,k,r['id'])),'') for r in rs if r['total']>paid(c,k,r['id'])]
+            rs,pm,t=ledger(c,k); opts=[(r['id'],(purchase_no(r['id']) if k=='purchase' else inv(r['id']))+' · '+r['supplier' if k=='purchase' else 'customer']+' · Due '+money(r['total']-pm.get(r['id'],0)),'') for r in rs if r['total']>pm.get(r['id'],0)]
             body+=panel(title,t+form('payment',csrf,hidden('kind',k)+dt()+sel('ref','Outstanding transaction',opts)+field('amount','Payment (₹)','number')+field('note','Payment method / reference'),'Record payment'))
         pay_recs=apply_filters(rows(c,'SELECT * FROM payments ORDER BY id DESC'),fp,lot_key=None,party_keys=('kind','note','actor'))
         tot_pay=sum(r['amount'] for r in pay_recs)
