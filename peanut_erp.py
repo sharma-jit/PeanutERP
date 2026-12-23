@@ -2,7 +2,7 @@
 """Groundnut ERP | Python 3.10+ | Run: python peanut_erp.py
 Database: PostgreSQL via DATABASE_URL env var, or SQLite (peanut_erp.sqlite3 / DB_PATH).
 """
-import sqlite3, os, secrets, hashlib, hmac, getpass, html, csv, io, time, sys, smtplib, re, ssl, queue
+import sqlite3, os, secrets, hashlib, hmac, getpass, html, csv, io, time, sys, smtplib, re, ssl, queue, gzip
 from email.message import EmailMessage
 from pathlib import Path
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -91,7 +91,7 @@ class PgConn:
                 except Exception: pass
             else:
                 self.raw.commit()
-                try: _PG_POOL.put_nowait(self.raw)
+                try: _PG_POOL.put_nowait((self.raw,time.time()))
                 except queue.Full: self.raw.close()
         except Exception:
             try: self.raw.close()
@@ -129,8 +129,10 @@ def connect():
     if DATABASE_URL:
         if not pgdb: raise RuntimeError('pg8000 is required when DATABASE_URL is set.')
         while True:
-            try: raw_c=_PG_POOL.get_nowait()
+            try: raw_c,last_ts=_PG_POOL.get_nowait()
             except queue.Empty: return PgConn(_new_pg_raw())
+            if time.time()-last_ts<60:
+                return PgConn(raw_c)
             try:
                 cur=raw_c.cursor(); cur.execute('SELECT 1'); raw_c.commit()
                 return PgConn(raw_c)
@@ -569,10 +571,10 @@ def filter_params(q):
         'p': max(1, int(get(q,'p','1'))) if get(q,'p','1').isdigit() else 1,
     }
 
-def filter_bar(c,page,fp,show_lot=True,show_dates=True,party_label='',show_product=False):
+def filter_bar(c,page,fp,show_lot=True,show_dates=True,party_label='',show_product=False,lots=None):
     parts=[]
     if show_lot:
-        opts=[('', 'All lots', '')]+[(str(l), lotno(l), '') for l in all_lots(c)]
+        opts=[('', 'All lots', '')]+[(str(l), lotno(l), '') for l in (lots if lots is not None else all_lots(c))]
         s_opts=''.join(f'<option value="{esc(v)}"{" selected" if str(v)==fp["f_lot"] else ""}>{esc(t)}</option>' for v,t,_ in opts)
         parts.append(f'<label>Lot number<select name="f_lot">{s_opts}</select></label>')
     if show_dates:
@@ -717,7 +719,7 @@ def render(c,page,user,csrf,q=None):
         metrics=[('Raw stock',qty(raw_tot)),('In production',qty(inprod_tot)),('Shingdana ready',qty(av['shingdana'])),('Fada ready',qty(av['fada'])),('Small peanuts ready',qty(av['kacchi_mungfali'])),('Total purchases',money(pur)),('Total sales',money(rev)),('Supplier payable',money(pur-pay)),('Customer receivable',money(rev-rec))]
         body='<div class="metrics">'+''.join(metric(k,v) for k,v in metrics)+'</div>'
         body+=panel('Quick actions','<div class="actions"><a class="btn" href="/purchase">+ New purchase</a><a class="btn" href="/raw">Shift to production</a><a class="btn" href="/sales">+ New sale</a><a class="btn" href="/quotes">Quotes</a><a class="btn secondary" href="/export?name=dashboard_pdf">Download PDF</a></div>')
-        body+=panel('Finished goods by lot',filter_bar(c,'dashboard',fp,show_dates=False,show_product=True)+stock_table(c,fp,sm))
+        body+=panel('Finished goods by lot',filter_bar(c,'dashboard',fp,show_dates=False,show_product=True,lots=ls)+stock_table(c,fp,sm))
     elif page=='purchase':
         if edit_id:
             r=select_record(c,'purchases',edit_id)
@@ -749,7 +751,7 @@ def render(c,page,user,csrf,q=None):
             t_data.append(row)
         tf_row=['Total ('+str(total)+')','','',qty(tot_tr),'']
         if is_admin: tf_row.append('')
-        body+=panel('Transfer history',filter_bar(c,'raw',fp,party_label='Machine / shift')+totals_bar([('Records',total),('Total Shifted Qty',qty(tot_tr))])+table(t_headers,t_data,tf_row)+pager_html('raw',fp,p,pages,total))
+        body+=panel('Transfer history',filter_bar(c,'raw',fp,party_label='Machine / shift',lots=ls)+totals_bar([('Records',total),('Total Shifted Qty',qty(tot_tr))])+table(t_headers,t_data,tf_row)+pager_html('raw',fp,p,pages,total))
     elif page=='production':
         if edit_id:
             r=select_record(c,'production',edit_id); tr=select_record(c,'transfers',r['transfer'])
@@ -776,7 +778,7 @@ def render(c,page,user,csrf,q=None):
     elif page=='stock':
         sm=load_summary(c); ls=sm['lots']
         av={p:sum(sm['prod'].get(l,{}).get(p,0)-sm['sold'].get(l,{}).get(p,0) for l in ls) for p in PROD_COLS}
-        body='<div class="metrics">'+''.join(metric(PRODUCTS[p],qty(av[p])) for p in PROD_COLS)+'</div>'+panel('Lot-wise finished goods register',filter_bar(c,'stock',fp,show_dates=False,show_product=True)+stock_table(c,fp,sm))+'<div class="actions"><a class="btn" href="/sales">Create sale</a><a class="btn secondary" href="/quotes">Create quote</a></div>'
+        body='<div class="metrics">'+''.join(metric(PRODUCTS[p],qty(av[p])) for p in PROD_COLS)+'</div>'+panel('Lot-wise finished goods register',filter_bar(c,'stock',fp,show_dates=False,show_product=True,lots=ls)+stock_table(c,fp,sm))+'<div class="actions"><a class="btn" href="/sales">Create sale</a><a class="btn secondary" href="/quotes">Create quote</a></div>'
     elif page=='sales':
         sm=load_summary(c); ls=sm['lots']
         if edit_id:
@@ -830,7 +832,7 @@ def render(c,page,user,csrf,q=None):
         tot_c=sum(r[1] for r in rr); tot_e=sum(r[2] for r in rr); tot_r=sum(r[3] for r in rr); tot_rem=sum(r[4] for r in rr); tot_d=sum(r[5] for r in rr)
         body='<div class="note">Final lot profit is shown only after all raw, production and finished goods are cleared. Open lots show sales less total recorded lot costs (not final profit). Shells, soil, moisture and wastage are treated as non-saleable.</div>'
         rf_row=['Total ('+str(len(rr))+')',money(tot_c),money(tot_e),money(tot_r),qty(tot_rem),money(tot_d),'']
-        body+=panel('Lot-wise profit & loss',filter_bar(c,'reports',fp,show_dates=False)+table(['Lot','Purchase cost','Processing','Sales','Remaining / in process','Sales less costs','Final P/L'],[[lotno(l),money(cost),money(exp),money(rev),qty(rem),money(diff),money(diff) if rem==0 else 'Open lot'] for l,cost,exp,rev,rem,diff in rr],rf_row))
+        body+=panel('Lot-wise profit & loss',filter_bar(c,'reports',fp,show_dates=False,lots=ls)+table(['Lot','Purchase cost','Processing','Sales','Remaining / in process','Sales less costs','Final P/L'],[[lotno(l),money(cost),money(exp),money(rev),qty(rem),money(diff),money(diff) if rem==0 else 'Open lot'] for l,cost,exp,rev,rem,diff in rr],rf_row))
         body+=panel('Export registers','<div class="actions"><a class="btn" href="/export?name=dashboard_pdf">Dashboard PDF</a>'+''.join(f'<a class="btn secondary" href="/export?name={n}">{esc(n.title())} CSV</a>' for n in ('purchases','transfers','production','sales','quotes','payments','lots','stock','profit'))+'</div><small>CSV files use raw database units (grams and paise), except stock and profit exports which label their units.</small>')
     elif page=='admin':
         if not is_admin: return panel('Access denied','Only admin can manage users.')
@@ -956,8 +958,14 @@ def export(c,name,user):
 class Handler(BaseHTTPRequestHandler):
     def output(self,body,status=200,ctype='text/html; charset=utf-8',extra=()):
         if isinstance(body,str): body=body.encode('utf-8')
+        extra_list=list(extra)
+        ae=self.headers.get('Accept-Encoding','')
+        if 'gzip' in ae and len(body)>1024 and (ctype.startswith('text/') or 'json' in ctype):
+            body=gzip.compress(body,compresslevel=5)
+            extra_list.append(('Content-Encoding','gzip'))
+            extra_list.append(('Vary','Accept-Encoding'))
         self.send_response(status); self.send_header('Content-Type',ctype); self.send_header('Content-Length',str(len(body))); self.send_header('Cache-Control','no-store'); self.send_header('X-Content-Type-Options','nosniff'); self.send_header('X-Frame-Options','DENY'); self.send_header('Referrer-Policy','same-origin')
-        for k,v in extra: self.send_header(k,v)
+        for k,v in extra_list: self.send_header(k,v)
         self.end_headers()
         if self.command!='HEAD': self.wfile.write(body)
     def do_HEAD(self): self.do_GET()
