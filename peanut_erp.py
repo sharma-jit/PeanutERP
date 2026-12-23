@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Groundnut ERP | Python 3.10+ | Run: python peanut_erp.py
-Database: peanut_erp.sqlite3 beside this file (or DB_PATH env var).
+Database: PostgreSQL via DATABASE_URL env var, or SQLite (peanut_erp.sqlite3 / DB_PATH).
 """
 import sqlite3, os, secrets, hashlib, hmac, getpass, html, csv, io, time, sys, smtplib, re, ssl
 from email.message import EmailMessage
@@ -17,9 +17,10 @@ except ImportError: pgdb=None
 DB=Path(os.environ.get('DB_PATH') or Path(__file__).resolve().with_name('peanut_erp.sqlite3'))
 DATABASE_URL=os.environ.get('DATABASE_URL','').strip()
 PORT=int(os.environ.get('PORT','8000'))
+PAGE_SIZE=10
+SESSIONS={}
 DB_ERRORS=(sqlite3.Error,pgdb.Error) if pgdb else (sqlite3.Error,)
 INTEGRITY_ERRORS=(sqlite3.IntegrityError,pgdb.IntegrityError) if pgdb else (sqlite3.IntegrityError,)
-SESSIONS={}
 PRODUCTS={
     'shingdana':'Shingdana / शिंगदाना',
     'fada':'Fada / फाड़े',
@@ -91,10 +92,10 @@ class PgConn:
         pg_sql=sql.replace('?','%s')
         upper=s.upper()
         is_ins_id=upper.startswith('INSERT INTO ') and not upper.startswith('INSERT INTO USERS') and 'RETURNING' not in upper
-        if is_ins_id: pg_sql+=' RETURNING id'
+        if is_ins_id and not upper.startswith('INSERT INTO LOTS(ID)'): pg_sql+=' RETURNING id'
         cur=self.raw.cursor()
         cur.execute(pg_sql,tuple(args))
-        lid=cur.fetchone()[0] if is_ins_id else None
+        lid=cur.fetchone()[0] if (is_ins_id and not upper.startswith('INSERT INTO LOTS(ID)')) else None
         return PgCursor(cur,lid)
     def executescript(self,script):
         cur=self.raw.cursor()
@@ -210,8 +211,11 @@ def phone_val(f,is_req=True):
     if not v:
         if is_req: raise ValueError('Please enter customer phone number.')
         return ''
-    if len(v)<7 or len(v)>20 or not re.fullmatch(r'[0-9+\-\s()]+',v):
-        raise ValueError('Enter a valid phone number (7-20 digits).')
+    if len(v)>20 or not re.fullmatch(r'[0-9+\-\s()]+',v):
+        raise ValueError('Enter a valid phone number (e.g. 9876543210 or +91 9876543210).')
+    digits=re.sub(r'\D','',v)
+    if len(digits)<10 or len(digits)>13 or len(set(digits))==1:
+        raise ValueError('Phone number must contain 10 to 13 valid digits.')
     return v
 def email_val(f):
     v=get(f,'email')
@@ -231,6 +235,14 @@ def select_record(c,table,i):
     r=c.execute(f'SELECT * FROM {table} WHERE id=?',(i,)).fetchone()
     if not r: raise ValueError('Record not found.')
     return r
+
+def ensure_lot(c,l):
+    if l<1 or l>1000: raise ValueError('Lot number must be between 1 and 1000.')
+    if not c.execute('SELECT 1 FROM lots WHERE id=?',(l,)).fetchone():
+        c.execute('INSERT INTO lots(id) VALUES(?)',(l,))
+        if DATABASE_URL:
+            c.execute("SELECT setval(pg_get_serial_sequence('lots','id'), GREATEST((SELECT COALESCE(MAX(id),1) FROM lots),1))")
+    return l
 
 def add_payment(c,k,i,d,a,n,actor):
     r=select_record(c,'purchases' if k=='purchase' else 'sales',i)
@@ -293,11 +305,11 @@ def action(c,f,user):
         if not g or not rate: raise ValueError('Weight and rate must be positive.')
         base=amount(g,rate,u); total=base+transport
         if payment>total: raise ValueError('Payment cannot exceed purchase cost.')
-        l=get(f,'lot','new')
-        if l=='new': l=c.execute('INSERT INTO lots DEFAULT VALUES').lastrowid
+        l_raw=get(f,'lot','new')
+        if l_raw=='new': l=c.execute('INSERT INTO lots DEFAULT VALUES').lastrowid
         else:
-            l=int(l); select_record(c,'lots',l)
-            if scalar(c,'SELECT COUNT(*) FROM transfers WHERE lot=?',(l,)): raise ValueError('Cannot add purchases to a lot after production has started. Create a new lot.')
+            l=ensure_lot(c,int(l_raw))
+            if scalar(c,'SELECT COUNT(*) FROM transfers WHERE lot=?',(l,)): raise ValueError('Cannot add purchases to a lot after production has started. Select an available green lot.')
             if scalar(c,'SELECT COUNT(*) FROM purchases WHERE lot=? AND material<>?',(l,material)): raise ValueError('Use the same material name for this lot.')
         i=c.execute('INSERT INTO purchases(lot,day,supplier,material,grams,rate,unit,base,transport,total,actor) VALUES(?,?,?,?,?,?,?,?,?,?,?)',(l,d,supplier,material,g,rate,u,base,transport,total,a)).lastrowid
         if payment: add_payment(c,'purchase',i,d,payment,'Initial payment',a)
@@ -305,7 +317,7 @@ def action(c,f,user):
         q_total=amount(g,q_rate,'kg')
         q_id=c.execute('INSERT INTO quotes(day,lot,source_purchase,customer,phone,email,product,grams,rate,total,notes,status,actor) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',(d,l,i,'Customer (update before sending)','','','shingdana',g,q_rate,q_total,f'Auto-created from {purchase_no(i)} ({lotno(l)})','Draft',a)).lastrowid
         audit(c,a,op,purchase_no(i)+' / '+lotno(l)+' / '+quote_no(q_id))
-        return f'Purchase saved and draft {quote_no(q_id)} created in Quotes.'
+        return f'Purchase {purchase_no(i)} ({lotno(l)}) saved and draft {quote_no(q_id)} created in Quotes.'
     if op=='edit_purchase':
         require_admin(role); i=int(get(f,'id')); old=select_record(c,'purchases',i)
         d=day(f); supplier=required(f,'supplier'); material=required(f,'material'); u=get(f,'unit'); g=grams(get(f,'weight'),u); rate=cash(get(f,'rate')); transport=cash(get(f,'transport','0'))
@@ -438,15 +450,21 @@ def action(c,f,user):
         add_user(c,name,get(f,'password'),'staff'); audit(c,a,op,name); return 'Staff account created.'
     raise ValueError('Unknown operation.')
 
-CSS="""*{box-sizing:border-box}body{margin:0;background:#f3f5f0;color:#172d25;font:15px system-ui,sans-serif}a{color:inherit;text-decoration:none}aside{position:fixed;inset:0 auto 0 0;width:240px;background:#183b30;color:#eef6ee;padding:24px 14px;overflow:auto}.brand{font-size:23px;font-weight:800;padding:0 12px 26px;letter-spacing:-.7px}.brand small{display:block;color:#a7c1b3;font-size:12px;letter-spacing:0;font-weight:400;margin-top:4px}nav a{display:block;padding:11px 12px;border-radius:8px;color:#cfdfd6;margin:2px 0}nav a:hover,nav .active{background:#355b49;color:#fff}main{margin-left:240px;padding:28px 36px;max-width:1700px}header{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:24px}h1{font-size:30px;letter-spacing:-1px;margin:0}h2{font-size:19px;margin:0 0 16px}h3{font-size:16px}.muted,small{color:#647869}.panel,.metric{background:#fff;border:1px solid #dce5dc;border-radius:14px;padding:20px;box-shadow:0 3px 12px #173b3008;margin-bottom:20px}.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px}.metric strong{display:block;font-size:25px;margin-top:9px;letter-spacing:-.6px}.metric{border-top:4px solid #48805c}form.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(195px,1fr));gap:15px;align-items:end}label{display:grid;font-size:13px;font-weight:650;gap:6px}label.chk{display:flex;align-items:center;gap:8px;min-height:40px}label.chk input{width:auto;min-height:auto}input,select,button{font:inherit;border-radius:8px;min-height:40px;padding:9px 11px}input,select{width:100%;border:1px solid #cbd8cb;background:#fbfcfa;color:#172d25}button,.btn{background:#246247;color:white;border:0;font-weight:650;cursor:pointer;border-radius:8px;padding:10px 14px;display:inline-block}button:hover,.btn:hover{background:#173e2c}.secondary{background:#e6eee5;color:#274435}.danger{background:#a74336}.tablewrap{overflow:auto}table{width:100%;border-collapse:collapse;text-align:left;white-space:nowrap;font-size:13px}th{background:#edf3eb;color:#496452;font-weight:700;padding:12px 10px}td{border-bottom:1px solid #e6ece6;padding:12px 10px}tr:last-child td{border-bottom:0}.note{background:#eaf4e9;border-left:4px solid #438058;padding:12px 16px;border-radius:8px;margin:0 0 20px}.error{background:#fbeae6;border-color:#b34b3a}.status{font-weight:650;color:#246247}.warning{color:#a25022}.inline{display:flex;gap:8px;align-items:center}.inline input{min-width:130px}.login{max-width:440px;margin:9vh auto;padding:24px}.login main{margin:0;padding:0}.login label{margin-bottom:15px}.login button{width:100%}.actions{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}.summary{background:#eaf4e9;border-radius:8px;padding:10px;align-self:stretch;color:#21492f;font-weight:650}.bar{height:10px;background:#e6eee5;border-radius:20px;overflow:hidden}.bar i{display:block;height:100%;background:#548569}.footer{font-size:12px;color:#839184;padding:20px 0}.logout{margin-top:20px}.logout button{background:#355b49;width:100%}@media(max-width:760px){aside{position:static;width:auto;padding:12px}nav{display:flex;overflow:auto;gap:4px}nav a{white-space:nowrap}.brand{padding:5px 10px}.logout{margin:8px}.logout button{width:auto}main{margin:0;padding:20px 12px}h1{font-size:24px}header{align-items:start}.metric strong{font-size:23px}}@media print{aside,.actions,form,button,header .muted{display:none}main{margin:0;padding:0}.panel{box-shadow:none}}"""
-JS="""function calc(){let f=document.querySelector('[data-calc]');if(!f)return;let n=k=>Number(f.elements[k]?.value||0);if(f.dataset.calc==='purchase'){let t=n('weight')*n('rate')+n('transport');f.querySelector('.summary').textContent='Total ₹'+t.toLocaleString('en-IN',{maximumFractionDigits:2})+'  ·  Due ₹'+(t-n('payment')).toLocaleString('en-IN',{maximumFractionDigits:2});}if(f.dataset.calc==='sale'||f.dataset.calc==='quote'){let o=f.elements.lot?.selectedOptions[0];let stock=o?.dataset[f.elements.product.value];let t=n('weight')*100*n('rate');let pre=stock!==undefined?'Available '+stock+' QTL  ·  ':'';f.querySelector('.summary').textContent=pre+'Total ₹'+t.toLocaleString('en-IN',{maximumFractionDigits:2})+(f.elements.payment?'  ·  Due ₹'+(t-n('payment')).toLocaleString('en-IN',{maximumFractionDigits:2}):'');}if(f.dataset.calc==='production'){let o=f.elements.transfer?.selectedOptions[0];let inp=Number(o?.dataset.weight||f.dataset.input||0);let t=['shingdana','fada','kacchi_mungfali','shells','soil','moisture','waste'].reduce((s,k)=>s+n(k),0);let rem=inp-t;f.querySelector('.summary').textContent='Input '+inp+' QTL  ·  Entered '+t.toFixed(5)+' QTL'+(rem>0?'  ·  '+rem.toFixed(5)+' QTL auto-added to wastage':'');}}document.addEventListener('input',calc);document.addEventListener('change',calc);document.addEventListener('DOMContentLoaded',calc);"""
+CSS="""*{box-sizing:border-box}body{margin:0;background:#f3f5f0;color:#172d25;font:15px system-ui,sans-serif}a{color:inherit;text-decoration:none}aside{position:fixed;inset:0 auto 0 0;width:240px;background:#183b30;color:#eef6ee;padding:24px 14px;overflow:auto}.brand{font-size:23px;font-weight:800;padding:0 12px 26px;letter-spacing:-.7px}.brand small{display:block;color:#a7c1b3;font-size:12px;letter-spacing:0;font-weight:400;margin-top:4px}nav a{display:block;padding:11px 12px;border-radius:8px;color:#cfdfd6;margin:2px 0}nav a:hover,nav .active{background:#355b49;color:#fff}main{margin-left:240px;padding:28px 36px;max-width:1700px}header{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:24px}h1{font-size:30px;letter-spacing:-1px;margin:0}h2{font-size:19px;margin:0 0 16px}h3{font-size:16px}.muted,small{color:#647869}.panel,.metric{background:#fff;border:1px solid #dce5dc;border-radius:14px;padding:20px;box-shadow:0 3px 12px #173b3008;margin-bottom:20px}.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px}.metric strong{display:block;font-size:25px;margin-top:9px;letter-spacing:-.6px}.metric{border-top:4px solid #48805c}form.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(195px,1fr));gap:15px;align-items:end}form.filterbar{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;align-items:end;background:#f7faf6;border:1px solid #dce5dc;border-radius:10px;padding:12px;margin-bottom:14px}label{display:grid;font-size:13px;font-weight:650;gap:6px}label.chk{display:flex;align-items:center;gap:8px;min-height:40px}label.chk input{width:auto;min-height:auto}input,select,button{font:inherit;border-radius:8px;min-height:40px;padding:9px 11px}input,select{width:100%;border:1px solid #cbd8cb;background:#fbfcfa;color:#172d25}button,.btn{background:#246247;color:white;border:0;font-weight:650;cursor:pointer;border-radius:8px;padding:10px 14px;display:inline-block}button:hover,.btn:hover{background:#173e2c}button:disabled{opacity:.6;cursor:wait}.secondary{background:#e6eee5;color:#274435}.danger{background:#a74336}.tablewrap{overflow:auto}table{width:100%;border-collapse:collapse;text-align:left;white-space:nowrap;font-size:13px}th{background:#edf3eb;color:#496452;font-weight:700;padding:12px 10px}td{border-bottom:1px solid #e6ece6;padding:12px 10px}tr:last-child td{border-bottom:0}tr.totals td{background:#eef4ec;font-weight:750;border-top:2px solid #c9d8c9;color:#172d25}.note{background:#eaf4e9;border-left:4px solid #438058;padding:12px 16px;border-radius:8px;margin:0 0 20px}.error{background:#fbeae6;border-color:#b34b3a}.status{font-weight:650;color:#246247}.warning{color:#a25022}.inline{display:flex;gap:8px;align-items:center}.inline input{min-width:130px}.login{max-width:440px;margin:9vh auto;padding:24px}.login main{margin:0;padding:0}.login label{margin-bottom:15px}.login button{width:100%}.actions{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}.summary{background:#eaf4e9;border-radius:8px;padding:10px;align-self:stretch;color:#21492f;font-weight:650}.totalsbar{display:flex;flex-wrap:wrap;gap:14px;background:#f4f8f3;border:1px solid #dce5dc;border-radius:8px;padding:10px 14px;margin-bottom:12px;font-size:13px}.totalsbar span b{color:#172d25}.pager{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-top:12px;font-size:13px}.pager .pages{display:flex;gap:6px;flex-wrap:wrap}.pager .btn{padding:6px 11px;min-height:auto;font-size:13px}.lotpicker{position:relative}.lotbtn{width:100%;text-align:left;background:#eaf4e9;color:#173e2c;border:1px solid #b8d3be;display:flex;justify-content:space-between;align-items:center}.lotbtn:hover{background:#dcebdd}.lotmenu{display:none;position:absolute;left:0;right:0;top:100%;margin-top:4px;background:#fff;border:1px solid #cbd8cb;border-radius:10px;box-shadow:0 10px 26px #0002;z-index:40;padding:8px}.lotmenu.open{display:block}.lotlist{max-height:230px;overflow:auto;margin-top:6px;display:grid;gap:3px}.lotopt{padding:7px 10px;border-radius:6px;font-size:13px;font-weight:600;display:flex;justify-content:space-between}.lotopt.avail{background:#eaf4e9;color:#1e563b;cursor:pointer}.lotopt.avail:hover{background:#d4ead4}.lotopt.prod{background:#fbeae6;color:#a74336;cursor:not-allowed;opacity:.88}.lotopt.sel{outline:2px solid #246247}.bar{height:10px;background:#e6eee5;border-radius:20px;overflow:hidden}.bar i{display:block;height:100%;background:#548569}.footer{font-size:12px;color:#839184;padding:20px 0}.logout{margin-top:20px}.logout button{background:#355b49;width:100%}@media(max-width:760px){aside{position:static;width:auto;padding:12px}nav{display:flex;overflow:auto;gap:4px}nav a{white-space:nowrap}.brand{padding:5px 10px}.logout{margin:8px}.logout button{width:auto}main{margin:0;padding:20px 12px}h1{font-size:24px}header{align-items:start}.metric strong{font-size:23px}}@media print{aside,.actions,form,button,header .muted,.pager{display:none}main{margin:0;padding:0}.panel{box-shadow:none}}"""
+JS="""function calc(){let f=document.querySelector('[data-calc]');if(!f)return;let n=k=>Number(f.elements[k]?.value||0);if(f.dataset.calc==='purchase'){let t=n('weight')*n('rate')+n('transport');f.querySelector('.summary').textContent='Total ₹'+t.toLocaleString('en-IN',{maximumFractionDigits:2})+'  ·  Due ₹'+(t-n('payment')).toLocaleString('en-IN',{maximumFractionDigits:2});}if(f.dataset.calc==='sale'||f.dataset.calc==='quote'){let o=f.elements.lot?.selectedOptions[0];let stock=o?.dataset[f.elements.product.value];let t=n('weight')*100*n('rate');let pre=stock!==undefined?'Available '+stock+' QTL  ·  ':'';f.querySelector('.summary').textContent=pre+'Total ₹'+t.toLocaleString('en-IN',{maximumFractionDigits:2})+(f.elements.payment?'  ·  Due ₹'+(t-n('payment')).toLocaleString('en-IN',{maximumFractionDigits:2}):'');}if(f.dataset.calc==='production'){let o=f.elements.transfer?.selectedOptions[0];let inp=Number(o?.dataset.weight||f.dataset.input||0);let t=['shingdana','fada','kacchi_mungfali','shells','soil','moisture','waste'].reduce((s,k)=>s+n(k),0);let rem=inp-t;f.querySelector('.summary').textContent='Input '+inp+' QTL  ·  Entered '+t.toFixed(5)+' QTL'+(rem>0?'  ·  '+rem.toFixed(5)+' QTL auto-added to wastage':'');}}
+function initLotPicker(){let p=document.querySelector('[data-lotpicker]');if(!p)return;let btn=p.querySelector('.lotbtn'),menu=p.querySelector('.lotmenu'),inp=p.querySelector('input[name="lot"]'),search=p.querySelector('.lotsearch'),opts=Array.from(p.querySelectorAll('.lotopt'));btn.addEventListener('click',()=>{menu.classList.toggle('open');if(menu.classList.contains('open'))search.focus();});search.addEventListener('input',()=>{let q=search.value.trim().toLowerCase();opts.forEach(o=>{o.style.display=o.dataset.label.toLowerCase().includes(q)?'flex':'none';});});opts.forEach(o=>{o.addEventListener('click',()=>{if(o.dataset.disabled==='1')return;inp.value=o.dataset.val;btn.querySelector('span').textContent=o.dataset.text;opts.forEach(x=>x.classList.remove('sel'));o.classList.add('sel');menu.classList.remove('open');});});document.addEventListener('click',e=>{if(!p.contains(e.target))menu.classList.remove('open');});}
+function initFilters(){document.querySelectorAll('form.filterbar').forEach(f=>{f.querySelectorAll('select,input[type="date"]').forEach(el=>el.addEventListener('change',()=>f.submit()));});}
+document.addEventListener('submit',e=>{let f=e.target;if(f.method&&f.method.toLowerCase()==='post'){if(f.dataset.submitting==='1'){e.preventDefault();return false;}f.dataset.submitting='1';f.querySelectorAll('button[type="submit"],button:not([type])').forEach(b=>{b.disabled=true;b.dataset.orig=b.textContent;b.textContent='Saving...';});}});
+document.addEventListener('input',calc);document.addEventListener('change',calc);document.addEventListener('DOMContentLoaded',()=>{calc();initLotPicker();initFilters();});"""
 NAV={'dashboard':'Dashboard / डैशबोर्ड','purchase':'Purchases / खरीद','raw':'Raw Material / कच्चा माल','production':'Production / उत्पादन','stock':'Finished Goods / तैयार माल','sales':'Sales / बिक्री','quotes':'Quotes / कोटेशन','ledger':'Payments & Ledgers','reports':'Profit & Reports','admin':'Administration'}
 
 def hidden(k,v): return f'<input type="hidden" name="{esc(k)}" value="{esc(v)}">'
-def field(k,label,typ='text',value='',step='0.01',minimum='0',req=True):
+def field(k,label,typ='text',value='',step='0.01',minimum='0',req=True,extra=''):
     attrs=f' step="{step}" min="{minimum}"' if typ=='number' else ''
     req_attr=' required' if req else ''
-    return f'<label>{esc(label)}<input name="{k}" type="{typ}" value="{esc(value)}"{attrs}{req_attr}></label>'
+    return f'<label>{esc(label)}<input name="{k}" type="{typ}" value="{esc(value)}"{attrs}{req_attr} {extra}></label>'
+def phone_field(value=''):
+    return field('phone','Customer phone','tel',value,req=True,extra='pattern="[0-9+\\-\\s()]{10,20}" maxlength="20" placeholder="e.g. 9876543210" title="Enter a valid 10 to 13 digit phone number"')
 def sel(k,label,options,selected=None):
     opts=[]
     for v,t,attrs in options:
@@ -454,10 +472,14 @@ def sel(k,label,options,selected=None):
         opts.append(f'<option value="{esc(v)}" {attrs}{s_attr}>{esc(t)}</option>')
     return f'<label>{esc(label)}<select name="{k}" required>'+''.join(opts)+'</select></label>'
 def form(op,csrf,inner,btn,calc='',inline=False,extra_attrs=''):
-    return f'<form method="post" action="/action" class="{"inline" if inline else "grid"}" data-calc="{calc}" {extra_attrs}>'+hidden('csrf',csrf)+hidden('op',op)+inner+f'<button type="submit">{esc(btn)}</button></form>'
+    stoken=hidden('submit_token',secrets.token_urlsafe(16)) if not inline else hidden('submit_token',secrets.token_urlsafe(16))
+    return f'<form method="post" action="/action" autocomplete="off" class="{"inline" if inline else "grid"}" data-calc="{calc}" {extra_attrs}>'+hidden('csrf',csrf)+stoken+hidden('op',op)+inner+f'<button type="submit">{esc(btn)}</button></form>'
 def panel(title,body): return '<section class="panel"><h2>'+esc(title)+'</h2>'+body+'</section>'
-def table(headers,data):
-    return '<div class="tablewrap"><table><thead><tr>'+''.join('<th>'+esc(h)+'</th>' for h in headers)+'</tr></thead><tbody>'+(''.join('<tr>'+''.join('<td>'+str(v)+'</td>' for v in row)+'</tr>' for row in data) if data else f'<tr><td colspan="{len(headers)}" class="muted">No records yet.</td></tr>')+'</tbody></table></div>'
+def table(headers,data,footer_row=None):
+    rows_html=''.join('<tr>'+''.join('<td>'+str(v)+'</td>' for v in row)+'</tr>' for row in data) if data else f'<tr><td colspan="{len(headers)}" class="muted">No records yet.</td></tr>'
+    if footer_row and data:
+        rows_html+='<tr class="totals">'+''.join('<td>'+str(v)+'</td>' for v in footer_row)+'</tr>'
+    return '<div class="tablewrap"><table><thead><tr>'+''.join('<th>'+esc(h)+'</th>' for h in headers)+'</tr></thead><tbody>'+rows_html+'</tbody></table></div>'
 def metric(label,value): return f'<div class="metric"><span class="muted">{esc(label)}</span><strong>{esc(value)}</strong></div>'
 def dt(value=None,k='day',label='Date / तारीख'): return field(k,label,'date',value or today_iso())
 def weight(label='Weight (QTL)',value=''): return field('weight',label,'number',value,'0.00001','0.00001')
@@ -471,37 +493,153 @@ def purchase_rows(c): return rows(c,'SELECT * FROM purchases ORDER BY id DESC')
 def sales_rows(c): return rows(c,'SELECT * FROM sales ORDER BY id DESC')
 def edit_btn(page,i): return f'<a class="btn secondary" href="/{page}?edit={i}">Edit</a>'
 
-def purchase_table(c,user):
+def lot_picker_1000(c):
+    in_prod={r['lot'] for r in rows(c,'SELECT DISTINCT lot FROM transfers')}
+    used_lots={r['lot'] for r in rows(c,'SELECT DISTINCT lot FROM purchases')}
+    default_lot=next((n for n in range(1,1001) if n not in in_prod and n not in used_lots),None)
+    if default_lot is None: default_lot=next((n for n in range(1,1001) if n not in in_prod),1)
+    items=[]
+    for n in range(1,1001):
+        lbl=lotno(n)
+        if n in in_prod:
+            items.append(f'<div class="lotopt prod" data-val="{n}" data-disabled="1" data-label="{lbl} in production" data-text="{lbl}"><span>{lbl}</span><small>In Production (Locked)</small></div>')
+        else:
+            tag='Has purchases' if n in used_lots else 'Available'
+            sel_cls=' sel' if n==default_lot else ''
+            items.append(f'<div class="lotopt avail{sel_cls}" data-val="{n}" data-disabled="0" data-label="{lbl} {n} {tag}" data-text="{lbl} ({tag})"><span>{lbl}</span><small>{tag}</small></div>')
+    def_tag='Has purchases' if default_lot in used_lots else 'Available'
+    return (f'<label>Lot number (1–1000)<div class="lotpicker" data-lotpicker>'
+            f'<input type="hidden" name="lot" value="{default_lot}">'
+            f'<button type="button" class="lotbtn"><span>{lotno(default_lot)} ({def_tag})</span><small>▼</small></button>'
+            f'<div class="lotmenu"><input type="search" class="lotsearch" placeholder="Search lot 1–1000 (e.g. 12 or LOT-012)...">'
+            f'<div class="lotlist">{"".join(items)}</div></div></div></label>')
+
+def filter_params(q):
+    return {
+        'f_lot': get(q,'f_lot'),
+        'f_from': get(q,'f_from'),
+        'f_to': get(q,'f_to'),
+        'f_party': get(q,'f_party'),
+        'f_product': get(q,'f_product'),
+        'p': max(1, int(get(q,'p','1'))) if get(q,'p','1').isdigit() else 1,
+    }
+
+def filter_bar(c,page,fp,show_lot=True,show_dates=True,party_label='',show_product=False):
+    parts=[]
+    if show_lot:
+        opts=[('', 'All lots', '')]+[(str(l), lotno(l), '') for l in all_lots(c)]
+        s_opts=''.join(f'<option value="{esc(v)}"{" selected" if str(v)==fp["f_lot"] else ""}>{esc(t)}</option>' for v,t,_ in opts)
+        parts.append(f'<label>Lot number<select name="f_lot">{s_opts}</select></label>')
+    if show_dates:
+        parts.append(f'<label>From date<input type="date" name="f_from" value="{esc(fp["f_from"])}"></label>')
+        parts.append(f'<label>To date<input type="date" name="f_to" value="{esc(fp["f_to"])}"></label>')
+    if party_label:
+        parts.append(f'<label>{esc(party_label)}<input type="search" name="f_party" value="{esc(fp["f_party"])}" placeholder="Type to filter..."></label>')
+    if show_product:
+        p_opts=[('', 'All products')]+[(k,v) for k,v in PRODUCTS.items()]
+        s_opts=''.join(f'<option value="{esc(v)}"{" selected" if v==fp["f_product"] else ""}>{esc(t)}</option>' for v,t in p_opts)
+        parts.append(f'<label>Product<select name="f_product">{s_opts}</select></label>')
+    return (f'<form method="get" action="/{page}" class="filterbar">{"".join(parts)}'
+            f'<div class="inline"><button type="submit">Filter</button><a class="btn secondary" href="/{page}">Reset</a></div></form>')
+
+def apply_filters(records,fp,lot_key='lot',day_key='day',party_keys=(),prod_key=None):
+    out=[]
+    fl=fp['f_lot']; ff=fp['f_from']; ft=fp['f_to']; fpa=fp['f_party'].lower(); fpr=fp['f_product']
+    for r in records:
+        if fl and lot_key and str(r[lot_key])!=fl: continue
+        if ff and day_key and r[day_key]<ff: continue
+        if ft and day_key and r[day_key]>ft: continue
+        if fpa and party_keys:
+            hay=' '.join(str(r[k]) for k in party_keys).lower()
+            if fpa not in hay: continue
+        if fpr and prod_key and r[prod_key]!=fpr: continue
+        out.append(r)
+    return out
+
+def paginate(records,page_num):
+    total=len(records)
+    pages=max(1,(total+PAGE_SIZE-1)//PAGE_SIZE)
+    p=min(max(1,page_num),pages)
+    start=(p-1)*PAGE_SIZE
+    return records[start:start+PAGE_SIZE], p, pages, total
+
+def pager_html(page,fp,p,pages,total):
+    if total<=PAGE_SIZE and p==1:
+        return f'<div class="pager"><span class="muted">Showing {total} of {total} record(s)</span></div>'
+    base={k:v for k,v in fp.items() if k!='p' and v}
+    def link(pg,label,active=False):
+        qs=urlencode({**base,'p':pg})
+        cls='btn' if active else 'btn secondary'
+        return f'<a class="{cls}" href="/{page}?{qs}">{esc(label)}</a>'
+    btns=[]
+    if p>1: btns.append(link(p-1,'Prev'))
+    for pg in range(max(1,p-2), min(pages,p+2)+1):
+        btns.append(link(pg,str(pg),pg==p))
+    if p<pages: btns.append(link(p+1,'Next'))
+    start=(p-1)*PAGE_SIZE+1 if total else 0
+    end=min(p*PAGE_SIZE,total)
+    return f'<div class="pager"><span class="muted">Showing {start}–{end} of {total} record(s) (Page {p} of {pages})</span><div class="pages">{"".join(btns)}</div></div>'
+
+def totals_bar(items):
+    return '<div class="totalsbar">'+' '.join(f'<span>{esc(k)}: <b>{esc(v)}</b></span>' for k,v in items)+'</div>'
+
+def purchase_table(c,user,fp):
+    recs=apply_filters(purchase_rows(c),fp,party_keys=('supplier','material'))
+    tot_g=sum(r['grams'] for r in recs); tot_base=sum(r['base'] for r in recs); tot_tr=sum(r['transport'] for r in recs)
+    tot_amt=sum(r['total'] for r in recs); tot_paid=sum(paid(c,'purchase',r['id']) for r in recs); tot_due=tot_amt-tot_paid
+    page_recs,p,pages,total=paginate(recs,fp['p'])
     headers=['Purchase','Date','Lot','Supplier','Material','Weight','Rate','Material cost','Transport','Total','Paid','Due']
     if user['role']=='admin': headers.append('Actions')
     data=[]
-    for r in purchase_rows(c):
-        row=[purchase_no(r['id']),r['day'],lotno(r['lot']),esc(r['supplier']),esc(r['material']),qty(r['grams']),money(r['rate'])+'/'+r['unit'],money(r['base']),money(r['transport']),money(r['total']),money(paid(c,'purchase',r['id'])),due(r['total']-paid(c,'purchase',r['id']))]
+    for r in page_recs:
+        p_amt=paid(c,'purchase',r['id'])
+        row=[purchase_no(r['id']),r['day'],lotno(r['lot']),esc(r['supplier']),esc(r['material']),qty(r['grams']),money(r['rate'])+'/'+r['unit'],money(r['base']),money(r['transport']),money(r['total']),money(p_amt),due(r['total']-p_amt)]
         if user['role']=='admin': row.append(edit_btn('purchase',r['id']))
         data.append(row)
-    return table(headers,data)
+    f_row=['Total ('+str(total)+')','','','','',qty(tot_g),'',money(tot_base),money(tot_tr),money(tot_amt),money(tot_paid),due(tot_due)]
+    if user['role']=='admin': f_row.append('')
+    bar=filter_bar(c,'purchase',fp,party_label='Supplier / Material')
+    tbar=totals_bar([('Records',total),('Total Qty',qty(tot_g)),('Material Cost',money(tot_base)),('Transport',money(tot_tr)),('Total Amount',money(tot_amt)),('Paid',money(tot_paid)),('Due',money(tot_due))])
+    return bar+tbar+table(headers,data,f_row)+pager_html('purchase',fp,p,pages,total)
 
-def stock_table(c):
-    return table(['Lot','Product','Received','Sold','Available'],[[lotno(l),PRODUCTS[p],qty(produced(c,l,p)),qty(sold(c,l,p)),status(qty(available(c,l,p)))] for l in all_lots(c) for p in PROD_COLS if produced(c,l,p) or sold(c,l,p)])
+def stock_table(c,fp=None):
+    all_rows=[[l,p,produced(c,l,p),sold(c,l,p),available(c,l,p)] for l in all_lots(c) for p in PROD_COLS if produced(c,l,p) or sold(c,l,p)]
+    if fp:
+        all_rows=[r for r in all_rows if (not fp['f_lot'] or str(r[0])==fp['f_lot']) and (not fp['f_product'] or r[1]==fp['f_product'])]
+    tot_rec=sum(r[2] for r in all_rows); tot_sol=sum(r[3] for r in all_rows); tot_av=sum(r[4] for r in all_rows)
+    disp=[[lotno(r[0]),PRODUCTS[r[1]],qty(r[2]),qty(r[3]),status(qty(r[4]))] for r in all_rows]
+    f_row=['Total','',qty(tot_rec),qty(tot_sol),status(qty(tot_av))]
+    return table(['Lot','Product','Received','Sold','Available'],disp,f_row)
 
-def sales_table(c,user,csrf):
+def sales_table(c,user,csrf,fp):
+    recs=apply_filters(sales_rows(c),fp,party_keys=('customer','phone','email'),prod_key='product')
+    active=[r for r in recs if not r['voided']]
+    tot_g=sum(r['grams'] for r in active); tot_amt=sum(r['total'] for r in active)
+    tot_paid=sum(paid(c,'sale',r['id']) for r in active); tot_bal=tot_amt-tot_paid
+    page_recs,p,pages,total=paginate(recs,fp['p'])
     data=[]
-    for r in sales_rows(c):
-        i=r['id']; p=paid(c,'sale',i)
+    for r in page_recs:
+        i=r['id']; pd=paid(c,'sale',i)
         contact=esc(r['phone'] or '-')+(f'<br><small>{esc(r["email"])}</small>' if r['email'] else '')
         controls=[f'<a class="btn secondary" href="/invoice?id={i}">Invoice</a>']
         if user['role']=='admin' and not r['voided']:
             controls.append(edit_btn('sales',i))
-            if not p:
+            if not pd:
                 controls.append(form('void',csrf,hidden('id',i)+field('reason','Cancellation reason'),'Cancel',inline=True))
-        data.append([inv(i),r['day'],esc(r['customer']),contact,lotno(r['lot']),PRODUCTS[r['product']],qty(r['grams']),money(r['rate'])+'/kg',money(r['total']),money(r['initial_paid']),money(r['total']-r['initial_paid']),money(p),money(r['total']-p),esc('Cancelled: '+r['reason']) if r['voided'] else status('Active'),'<div class="inline">'+''.join(controls)+'</div>'])
-    return table(['Invoice','Date','Customer','Contact','Lot','Product','Weight','Rate','Total','Initial receipt','Initial credit','Total received','Balance*','Status','Actions'],data)+'<small>* Cancelled invoices are excluded from outstanding balances and reports.</small>'
+        data.append([inv(i),r['day'],esc(r['customer']),contact,lotno(r['lot']),PRODUCTS[r['product']],qty(r['grams']),money(r['rate'])+'/kg',money(r['total']),money(r['initial_paid']),money(r['total']-r['initial_paid']),money(pd),money(r['total']-pd),esc('Cancelled: '+r['reason']) if r['voided'] else status('Active'),'<div class="inline">'+''.join(controls)+'</div>'])
+    f_row=['Total (Active '+str(len(active))+')','','','','','',qty(tot_g),'',money(tot_amt),'','',money(tot_paid),money(tot_bal),'','']
+    bar=filter_bar(c,'sales',fp,party_label='Customer / Phone',show_product=True)
+    tbar=totals_bar([('Matching Records',total),('Active Qty',qty(tot_g)),('Total Sales',money(tot_amt)),('Received',money(tot_paid)),('Balance',money(tot_bal))])
+    return bar+tbar+table(['Invoice','Date','Customer','Contact','Lot','Product','Weight','Rate','Total','Initial receipt','Initial credit','Total received','Balance*','Status','Actions'],data,f_row)+pager_html('sales',fp,p,pages,total)+'<small>* Cancelled invoices are excluded from totals, outstanding balances, and reports.</small>'
 
 def ledger(c,k):
     rec=purchase_rows(c) if k=='purchase' else [r for r in sales_rows(c) if not r['voided']]; name='supplier' if k=='purchase' else 'customer'; agg={}
     for r in rec:
         a=agg.setdefault(r[name],[0,0]); a[0]+=r['total']; a[1]+=paid(c,k,r['id'])
-    return rec,table([name.title(),'Total','Paid / received','Outstanding'],[[esc(n),money(v[0]),money(v[1]),due(v[0]-v[1])] for n,v in sorted(agg.items())])
+    tot_a=sum(v[0] for v in agg.values()); tot_p=sum(v[1] for v in agg.values())
+    f_row=['Total','',money(tot_p),due(tot_a-tot_p)]
+    f_row[1]=money(tot_a)
+    return rec,table([name.title(),'Total','Paid / received','Outstanding'],[[esc(n),money(v[0]),money(v[1]),due(v[0]-v[1])] for n,v in sorted(agg.items())],f_row)
 
 def report_rows(c):
     out=[]
@@ -515,37 +653,44 @@ def report_rows(c):
 
 def render(c,page,user,csrf,q=None):
     ls=all_lots(c); body=''; q=q or {}; is_admin=user['role']=='admin'
+    fp=filter_params(q)
     edit_id=int(get(q,'edit')) if is_admin and get(q,'edit').isdigit() else None
     if page=='dashboard':
         pur=sum(r['total'] for r in purchase_rows(c)); pay=sum(paid(c,'purchase',r['id']) for r in purchase_rows(c)); sr=[r for r in sales_rows(c) if not r['voided']]; rev=sum(r['total'] for r in sr); rec=sum(paid(c,'sale',r['id']) for r in sr)
         metrics=[('Raw stock',qty(sum(raw(c,l) for l in ls))),('In production',qty(sum(wip(c,l)+pending(c,l) for l in ls))),('Shingdana ready',qty(sum(available(c,l,'shingdana') for l in ls))),('Fada ready',qty(sum(available(c,l,'fada') for l in ls))),('Small peanuts ready',qty(sum(available(c,l,'kacchi_mungfali') for l in ls))),('Total purchases',money(pur)),('Total sales',money(rev)),('Supplier payable',money(pur-pay)),('Customer receivable',money(rev-rec))]
         body='<div class="metrics">'+''.join(metric(k,v) for k,v in metrics)+'</div>'
         body+=panel('Quick actions','<div class="actions"><a class="btn" href="/purchase">+ New purchase</a><a class="btn" href="/raw">Shift to production</a><a class="btn" href="/sales">+ New sale</a><a class="btn" href="/quotes">Quotes</a><a class="btn secondary" href="/export?name=dashboard_pdf">Download PDF</a></div>')
-        body+=panel('Finished goods by lot',stock_table(c))
+        body+=panel('Finished goods by lot',filter_bar(c,'dashboard',fp,show_dates=False,show_product=True)+stock_table(c,fp))
     elif page=='purchase':
         if edit_id:
             r=select_record(c,'purchases',edit_id)
             w_val=qtl_str(r['grams']) if r['unit']=='qtl' else f'{Decimal(r["grams"])/1000:.3f}'.rstrip('0').rstrip('.')
             body+=panel('Edit '+purchase_no(r['id']),form('edit_purchase',csrf,hidden('id',r['id'])+dt(r['day'])+field('supplier','Supplier name / व्यक्ति का नाम','text',r['supplier'])+field('material','Material','text',r['material'])+sel('unit','Weight and rate unit',[('qtl','QTL / ₹ per quintal',''),('kg','KG / ₹ per kg','')],r['unit'])+weight('Weight in selected unit',w_val)+field('rate','Purchase rate (₹)','number',rupees_str(r['rate']))+field('transport','Transport / other purchase cost (₹)','number',rupees_str(r['transport']))+'<a class="btn secondary" href="/purchase">Cancel</a>','Save changes'))
-        options=[('new','Create new lot','')]+lot_options(c,lambda l:not scalar(c,'SELECT COUNT(*) FROM transfers WHERE lot=?',(l,)))
-        body+=panel('New purchase / नई खरीद',form('purchase',csrf,dt()+sel('lot','Lot number',options)+field('supplier','Supplier name / व्यक्ति का नाम')+field('material','Material','text','Groundnut / मूंगफली')+sel('unit','Weight and rate unit',[('qtl','QTL / ₹ per quintal',''),('kg','KG / ₹ per kg','')])+weight('Weight in selected unit')+field('rate','Purchase rate (₹)','number')+field('transport','Transport / other purchase cost (₹)','number','0')+payment_field()+'<div class="summary"></div>','Save purchase','purchase'))+panel('Purchase register',purchase_table(c,user))
+        body+=panel('New purchase / नई खरीद',form('purchase',csrf,dt()+lot_picker_1000(c)+field('supplier','Supplier name / व्यक्ति का नाम')+field('material','Material','text','Groundnut / मूंगफली')+sel('unit','Weight and rate unit',[('qtl','QTL / ₹ per quintal',''),('kg','KG / ₹ per kg','')])+weight('Weight in selected unit')+field('rate','Purchase rate (₹)','number')+field('transport','Transport / other purchase cost (₹)','number','0')+payment_field()+'<div class="summary"></div>','Save purchase','purchase'))+panel('Purchase register',purchase_table(c,user,fp))
     elif page=='raw':
         if edit_id:
             r=select_record(c,'transfers',edit_id)
             body+=panel('Edit '+batch(r['id']),form('edit_transfer',csrf,hidden('id',r['id'])+dt(r['day'])+weight('Weight (QTL)',qtl_str(r['grams']))+field('machine','Machine / shift','text',r['machine'])+'<a class="btn secondary" href="/raw">Cancel</a>','Save changes'))
-        data=[]
+        data=[]; tot_g=tot_used=0
         for l in ls:
+            if fp['f_lot'] and str(l)!=fp['f_lot']: continue
             g=scalar(c,'SELECT SUM(grams) FROM purchases WHERE lot=?',(l,)); used=g-raw(c,l)
+            tot_g+=g; tot_used+=used
             data.append([lotno(l),qty(g),qty(used),status(qty(g-used)),f'<div class="bar"><i style="width:{100*used/g if g else 0:.1f}%"></i></div>'])
-        body+=panel('Shift to production / प्रोडक्शन में भेजें',form('transfer',csrf,dt()+sel('lot','Available raw lot',[(l,lotno(l)+' · '+qty(raw(c,l)),'') for l in ls if raw(c,l)>0])+weight()+field('machine','Machine / shift'),'Shift to production'))+panel('Raw material register',table(['Lot','Purchased','Shifted','Remaining','Processed share'],data))
+        body+=panel('Shift to production / प्रोडक्शन में भेजें',form('transfer',csrf,dt()+sel('lot','Available raw lot',[(l,lotno(l)+' · '+qty(raw(c,l)),'') for l in ls if raw(c,l)>0])+weight()+field('machine','Machine / shift'),'Shift to production'))+panel('Raw material register',table(['Lot','Purchased','Shifted','Remaining','Processed share'],data,['Total',qty(tot_g),qty(tot_used),status(qty(tot_g-tot_used)),'']))
+        trs=apply_filters(rows(c,'SELECT * FROM transfers ORDER BY id DESC'),fp,party_keys=('machine',))
+        tot_tr=sum(tr['grams'] for tr in trs)
+        page_trs,p,pages,total=paginate(trs,fp['p'])
         t_headers=['Batch','Lot','Date','Weight','Machine']
         if is_admin: t_headers.append('Actions')
         t_data=[]
-        for tr in rows(c,'SELECT * FROM transfers ORDER BY id DESC'):
+        for tr in page_trs:
             row=[batch(tr['id']),lotno(tr['lot']),tr['day'],qty(tr['grams']),esc(tr['machine'])]
             if is_admin: row.append(edit_btn('raw',tr['id']))
             t_data.append(row)
-        body+=panel('Transfer history',table(t_headers,t_data))
+        tf_row=['Total ('+str(total)+')','','',qty(tot_tr),'']
+        if is_admin: tf_row.append('')
+        body+=panel('Transfer history',filter_bar(c,'raw',fp,party_label='Machine / shift')+totals_bar([('Records',total),('Total Shifted Qty',qty(tot_tr))])+table(t_headers,t_data,tf_row)+pager_html('raw',fp,p,pages,total))
     elif page=='production':
         if edit_id:
             r=select_record(c,'production',edit_id); tr=select_record(c,'transfers',r['transfer'])
@@ -558,28 +703,36 @@ def render(c,page,user,csrf,q=None):
         chk='<label class="chk"><input type="checkbox" name="stock_now" value="1" checked>Immediately transfer finished goods to stock</label>'
         body+=panel('Record batch output / उत्पादन एंट्री',form('production',csrf,dt()+sel('transfer','Production batch',opts)+out_fields+field('expense','Processing expenses (₹)','number','0')+chk+'<div class="summary"></div>','Save output','production'))
         body+=panel('Awaiting processing',table(['Batch','Lot','Date','Input','Machine'],[[batch(t['id']),lotno(t['lot']),t['day'],qty(t['grams']),esc(t['machine'])] for t in ts]))
+        all_prod=apply_filters(rows(c,'SELECT p.*,t.lot,t.grams,t.machine FROM production p JOIN transfers t ON t.id=p.transfer ORDER BY p.id DESC'),fp,party_keys=('machine',))
+        sums={k:sum(r[k] for r in all_prod) for k in ('grams','shingdana','fada','kacchi_mungfali','shells','soil','moisture','waste','expense')}
+        page_prod,p,pages,total=paginate(all_prod,fp['p'])
         data=[]
-        for r in rows(c,'SELECT p.*,t.lot,t.grams,t.machine FROM production p JOIN transfers t ON t.id=p.transfer ORDER BY p.id DESC'):
+        for r in page_prod:
             control=status('Stocked '+r['stocked']) if r['stocked'] else form('stock',csrf,hidden('id',r['id'])+dt(),'Transfer to good stock',inline=True)
             if is_admin: control=f'<div class="inline">{control}{edit_btn("production",r["id"])}</div>'
             data.append([batch(r['transfer']),lotno(r['lot']),r['day'],esc(r['machine']),qty(r['grams']),*[qty(r[k]) for k in ('shingdana','fada','kacchi_mungfali','shells','soil','moisture','waste')],money(r['expense']),control])
-        body+=panel('Production history',table(['Batch','Lot','Date','Machine','Input','Shingdana','Fada','Small peanuts','Shells','Soil','Moisture','Waste','Expense','Status / action'],data))
+        f_row=['Total ('+str(total)+')','','','',qty(sums['grams']),*[qty(sums[k]) for k in ('shingdana','fada','kacchi_mungfali','shells','soil','moisture','waste')],money(sums['expense']),'']
+        tbar=totals_bar([('Batches',total),('Input',qty(sums['grams'])),('Shingdana',qty(sums['shingdana'])),('Fada',qty(sums['fada'])),('Small peanuts',qty(sums['kacchi_mungfali'])),('Expense',money(sums['expense']))])
+        body+=panel('Production history',filter_bar(c,'production',fp,party_label='Machine / shift')+tbar+table(['Batch','Lot','Date','Machine','Input','Shingdana','Fada','Small peanuts','Shells','Soil','Moisture','Waste','Expense','Status / action'],data,f_row)+pager_html('production',fp,p,pages,total))
     elif page=='stock':
-        body='<div class="metrics">'+''.join(metric(PRODUCTS[p],qty(sum(available(c,l,p) for l in ls))) for p in PROD_COLS)+'</div>'+panel('Lot-wise finished goods register',stock_table(c))+'<div class="actions"><a class="btn" href="/sales">Create sale</a><a class="btn secondary" href="/quotes">Create quote</a></div>'
+        body='<div class="metrics">'+''.join(metric(PRODUCTS[p],qty(sum(available(c,l,p) for l in ls))) for p in PROD_COLS)+'</div>'+panel('Lot-wise finished goods register',filter_bar(c,'stock',fp,show_dates=False,show_product=True)+stock_table(c,fp))+'<div class="actions"><a class="btn" href="/sales">Create sale</a><a class="btn secondary" href="/quotes">Create quote</a></div>'
     elif page=='sales':
         if edit_id:
             r=select_record(c,'sales',edit_id)
             if not r['voided']:
-                body+=panel('Edit '+inv(r['id']),form('edit_sale',csrf,hidden('id',r['id'])+dt(r['day'])+field('customer','Customer name','text',r['customer'])+field('phone','Customer phone','text',r['phone'])+field('email','Customer email (optional)','email',r['email'],req=False)+sel('product','Product',[(p,n,'') for p,n in PRODUCTS.items()],r['product'])+weight('Sold quantity (QTL)',qtl_str(r['grams']))+field('rate','Sale rate (₹ per KG)','number',rupees_str(r['rate']))+'<a class="btn secondary" href="/sales">Cancel</a>','Save changes'))
+                body+=panel('Edit '+inv(r['id']),form('edit_sale',csrf,hidden('id',r['id'])+dt(r['day'])+field('customer','Customer name','text',r['customer'])+phone_field(r['phone'])+field('email','Customer email (optional)','email',r['email'],req=False)+sel('product','Product',[(p,n,'') for p,n in PRODUCTS.items()],r['product'])+weight('Sold quantity (QTL)',qtl_str(r['grams']))+field('rate','Sale rate (₹ per KG)','number',rupees_str(r['rate']))+'<a class="btn secondary" href="/sales">Cancel</a>','Save changes'))
         opts=[(l,lotno(l)+' · Shingdana '+qty(available(c,l,'shingdana'))+' · Fada '+qty(available(c,l,'fada'))+' · Small '+qty(available(c,l,'kacchi_mungfali')),' '.join(f'data-{p}="{available(c,l,p)/100000}"' for p in PROD_COLS)) for l in ls if any(available(c,l,p)>0 for p in PROD_COLS)]
-        body+=panel('New sale / नई बिक्री',form('sale',csrf,dt()+field('customer','Customer name')+field('phone','Customer phone')+field('email','Customer email (optional)','email','',req=False)+sel('lot','Lot number',opts)+sel('product','Product',[(p,n,'') for p,n in PRODUCTS.items()])+weight('Sold quantity (QTL)')+field('rate','Sale rate (₹ per KG)','number')+payment_field()+'<div class="summary"></div>','Save sale','sale'))+panel('Sales history',sales_table(c,user,csrf))
+        body+=panel('New sale / नई बिक्री',form('sale',csrf,dt()+field('customer','Customer name')+phone_field()+field('email','Customer email (optional)','email','',req=False)+sel('lot','Lot number',opts)+sel('product','Product',[(p,n,'') for p,n in PRODUCTS.items()])+weight('Sold quantity (QTL)')+field('rate','Sale rate (₹ per KG)','number')+payment_field()+'<div class="summary"></div>','Save sale','sale'))+panel('Sales history',sales_table(c,user,csrf,fp))
     elif page=='quotes':
         if edit_id:
             r=select_record(c,'quotes',edit_id)
-            body+=panel('Edit '+quote_no(r['id']),form('edit_quote',csrf,hidden('id',r['id'])+dt(r['day'])+sel('lot','Lot number',lot_options(c),r['lot'])+field('customer','Customer name','text',r['customer'])+field('phone','Customer phone','text',r['phone'])+field('email','Customer email (optional)','email',r['email'],req=False)+sel('product','Product',[(p,n,'') for p,n in PRODUCTS.items()],r['product'])+weight('Quoted quantity (QTL)',qtl_str(r['grams']))+field('rate','Rate (₹ per KG)','number',rupees_str(r['rate']))+field('notes','Notes (optional)','text',r['notes'],req=False)+'<a class="btn secondary" href="/quotes">Cancel</a>','Save changes'))
-        body+=panel('Create quote / नया कोटेशन',form('quote',csrf,dt()+sel('lot','Lot number',lot_options(c))+field('customer','Customer name')+field('phone','Customer phone')+field('email','Customer email (optional)','email','',req=False)+sel('product','Product',[(p,n,'') for p,n in PRODUCTS.items()])+weight('Quoted quantity (QTL)')+field('rate','Rate (₹ per KG)','number')+field('notes','Notes (optional)','text','',req=False)+'<div class="summary"></div>','Save quote','quote'))
+            body+=panel('Edit '+quote_no(r['id']),form('edit_quote',csrf,hidden('id',r['id'])+dt(r['day'])+sel('lot','Lot number',lot_options(c),r['lot'])+field('customer','Customer name','text',r['customer'])+phone_field(r['phone'])+field('email','Customer email (optional)','email',r['email'],req=False)+sel('product','Product',[(p,n,'') for p,n in PRODUCTS.items()],r['product'])+weight('Quoted quantity (QTL)',qtl_str(r['grams']))+field('rate','Rate (₹ per KG)','number',rupees_str(r['rate']))+field('notes','Notes (optional)','text',r['notes'],req=False)+'<a class="btn secondary" href="/quotes">Cancel</a>','Save changes'))
+        body+=panel('Create quote / नया कोटेशन',form('quote',csrf,dt()+sel('lot','Lot number',lot_options(c))+field('customer','Customer name')+phone_field()+field('email','Customer email (optional)','email','',req=False)+sel('product','Product',[(p,n,'') for p,n in PRODUCTS.items()])+weight('Quoted quantity (QTL)')+field('rate','Rate (₹ per KG)','number')+field('notes','Notes (optional)','text','',req=False)+'<div class="summary"></div>','Save quote','quote'))
+        q_recs=apply_filters(rows(c,'SELECT * FROM quotes ORDER BY id DESC'),fp,party_keys=('customer','phone','email','notes'),prod_key='product')
+        tot_g=sum(r['grams'] for r in q_recs); tot_amt=sum(r['total'] for r in q_recs)
+        page_q,p,pages,total=paginate(q_recs,fp['p'])
         q_data=[]
-        for r in rows(c,'SELECT * FROM quotes ORDER BY id DESC'):
+        for r in page_q:
             i=r['id']
             send_form=form('send_quote',csrf,hidden('id',i)+(field('email','','email',r['email'],req=True) if not r['email'] else ''),'Send Quote',inline=True)
             acts=[f'<a class="btn secondary" href="/quote?id={i}">View</a>']
@@ -587,7 +740,8 @@ def render(c,page,user,csrf,q=None):
             acts.append(send_form)
             st=status('Sent'+(f' ({r["sent_at"]})' if r['sent_at'] else '')) if r['status']=='Sent' else esc(r['status'])
             q_data.append([quote_no(i),r['day'],lotno(r['lot']),esc(r['customer']),esc(r['phone'] or '-'),esc(r['email'] or '-'),PRODUCTS[r['product']],qty(r['grams']),money(r['rate'])+'/kg',money(r['total']),st,'<div class="inline">'+''.join(acts)+'</div>'])
-        body+=panel('Quotes register',table(['Quote','Date','Lot','Customer','Phone','Email','Product','Weight','Rate','Total','Status','Actions'],q_data))
+        qf_row=['Total ('+str(total)+')','','','','','','',qty(tot_g),'',money(tot_amt),'','']
+        body+=panel('Quotes register',filter_bar(c,'quotes',fp,party_label='Customer / Phone',show_product=True)+totals_bar([('Quotes',total),('Total Qty',qty(tot_g)),('Total Amount',money(tot_amt))])+table(['Quote','Date','Lot','Customer','Phone','Email','Product','Weight','Rate','Total','Status','Actions'],q_data,qf_row)+pager_html('quotes',fp,p,pages,total))
     elif page=='ledger':
         if edit_id:
             r=select_record(c,'payments',edit_id)
@@ -595,28 +749,39 @@ def render(c,page,user,csrf,q=None):
         for k,title in [('purchase','Supplier payments / देनदारी'),('sale','Customer receipts / लेनदारी')]:
             rs,t=ledger(c,k); opts=[(r['id'],(purchase_no(r['id']) if k=='purchase' else inv(r['id']))+' · '+r['supplier' if k=='purchase' else 'customer']+' · Due '+money(r['total']-paid(c,k,r['id'])),'') for r in rs if r['total']>paid(c,k,r['id'])]
             body+=panel(title,t+form('payment',csrf,hidden('kind',k)+dt()+sel('ref','Outstanding transaction',opts)+field('amount','Payment (₹)','number')+field('note','Payment method / reference'),'Record payment'))
+        pay_recs=apply_filters(rows(c,'SELECT * FROM payments ORDER BY id DESC'),fp,lot_key=None,party_keys=('kind','note','actor'))
+        tot_pay=sum(r['amount'] for r in pay_recs)
+        page_pay,p,pages,total=paginate(pay_recs,fp['p'])
         p_headers=['Date','Type','Reference','Amount','Note','Recorded by']
         if is_admin: p_headers.append('Actions')
         p_data=[]
-        for r in rows(c,'SELECT * FROM payments ORDER BY id DESC'):
+        for r in page_pay:
             row=[r['day'],r['kind'],purchase_no(r['ref']) if r['kind']=='purchase' else inv(r['ref']),money(r['amount']),esc(r['note']),esc(r['actor'])]
             if is_admin: row.append(edit_btn('ledger',r['id']))
             p_data.append(row)
-        body+=panel('Payment history',table(p_headers,p_data))
+        pf_row=['Total ('+str(total)+')','','',money(tot_pay),'','']
+        if is_admin: pf_row.append('')
+        body+=panel('Payment history',filter_bar(c,'ledger',fp,show_lot=False,party_label='Type / Note / User')+totals_bar([('Payments',total),('Total Amount',money(tot_pay))])+table(p_headers,p_data,pf_row)+pager_html('ledger',fp,p,pages,total))
     elif page=='reports':
-        rr=report_rows(c); body='<div class="note">Final lot profit is shown only after all raw, production and finished goods are cleared. Open lots show sales less total recorded lot costs (not final profit). Shells, soil, moisture and wastage are treated as non-saleable.</div>'
-        body+=panel('Lot-wise profit & loss',table(['Lot','Purchase cost','Processing','Sales','Remaining / in process','Sales less costs','Final P/L'],[[lotno(l),money(cost),money(exp),money(rev),qty(rem),money(diff),money(diff) if rem==0 else 'Open lot'] for l,cost,exp,rev,rem,diff in rr]))
-        body+=panel('Export registers','<div class="actions"><a class="btn" href="/export?name=dashboard_pdf">Dashboard PDF</a>'+''.join(f'<a class="btn secondary" href="/export?name={n}">{esc(n.title())} CSV</a>' for n in ('purchases','transfers','production','sales','quotes','payments','lots','stock','profit'))+'</div><small>CSV files use raw database units (grams and paise), except stock and profit exports which label their units. Backup the SQLite database while the application is closed.</small>')
+        rr=[r for r in report_rows(c) if not fp['f_lot'] or str(r[0])==fp['f_lot']]
+        tot_c=sum(r[1] for r in rr); tot_e=sum(r[2] for r in rr); tot_r=sum(r[3] for r in rr); tot_rem=sum(r[4] for r in rr); tot_d=sum(r[5] for r in rr)
+        body='<div class="note">Final lot profit is shown only after all raw, production and finished goods are cleared. Open lots show sales less total recorded lot costs (not final profit). Shells, soil, moisture and wastage are treated as non-saleable.</div>'
+        rf_row=['Total ('+str(len(rr))+')',money(tot_c),money(tot_e),money(tot_r),qty(tot_rem),money(tot_d),'']
+        body+=panel('Lot-wise profit & loss',filter_bar(c,'reports',fp,show_dates=False)+table(['Lot','Purchase cost','Processing','Sales','Remaining / in process','Sales less costs','Final P/L'],[[lotno(l),money(cost),money(exp),money(rev),qty(rem),money(diff),money(diff) if rem==0 else 'Open lot'] for l,cost,exp,rev,rem,diff in rr],rf_row))
+        body+=panel('Export registers','<div class="actions"><a class="btn" href="/export?name=dashboard_pdf">Dashboard PDF</a>'+''.join(f'<a class="btn secondary" href="/export?name={n}">{esc(n.title())} CSV</a>' for n in ('purchases','transfers','production','sales','quotes','payments','lots','stock','profit'))+'</div><small>CSV files use raw database units (grams and paise), except stock and profit exports which label their units.</small>')
     elif page=='admin':
         if not is_admin: return panel('Access denied','Only admin can manage users.')
-        body=panel('Create staff account',form('user',csrf,field('name','Username')+field('password','Password (10+ characters)','password'),'Create staff'))+panel('Users',table(['Username','Role'],[[esc(r['name']),esc(r['role'])] for r in rows(c,'SELECT name,role FROM users ORDER BY name')]))+panel('Audit history',table(['Time (UTC)','User','Action','Details'],[[r['stamp'],esc(r['actor']),esc(r['action']),esc(r['detail'])] for r in rows(c,'SELECT * FROM audit ORDER BY id DESC LIMIT 200')]))
+        aud=rows(c,'SELECT * FROM audit ORDER BY id DESC LIMIT 200')
+        page_aud,p,pages,total=paginate(aud,fp['p'])
+        body=panel('Create staff account',form('user',csrf,field('name','Username')+field('password','Password (10+ characters)','password'),'Create staff'))+panel('Users',table(['Username','Role'],[[esc(r['name']),esc(r['role'])] for r in rows(c,'SELECT name,role FROM users ORDER BY name')]))+panel('Audit history',table(['Time (UTC)','User','Action','Details'],[[r['stamp'],esc(r['actor']),esc(r['action']),esc(r['detail'])] for r in page_aud])+pager_html('admin',fp,p,pages,total))
     return body
 
 def layout(page,body,user=None,csrf='',msg='',error=False):
     notice=('<div class="note '+('error' if error else '')+'">'+esc(msg)+'</div>') if msg else ''
     if user:
         nav=''.join(f'<a class="{"active" if p==page else ""}" href="/{p}">{esc(n)}</a>' for p,n in NAV.items() if p!='admin' or user['role']=='admin')
-        content='<aside><div class="brand">Groundnut ERP<small>Processing & inventory</small></div><nav>'+nav+'</nav><form method="post" action="/logout" class="logout">'+hidden('csrf',csrf)+'<button>Sign out</button></form></aside><main><header><h1>'+esc(NAV.get(page,page))+'</h1><span class="muted">'+esc(user['name'])+' · '+esc(user['role'])+'</span></header>'+notice+body+'<div class="footer">Groundnut ERP · SQLite database · 1 QTL = 100 KG</div></main>'
+        db_lbl='PostgreSQL' if DATABASE_URL else 'SQLite'
+        content='<aside><div class="brand">Groundnut ERP<small>Processing & inventory</small></div><nav>'+nav+'</nav><form method="post" action="/logout" class="logout">'+hidden('csrf',csrf)+'<button>Sign out</button></form></aside><main><header><h1>'+esc(NAV.get(page,page))+'</h1><span class="muted">'+esc(user['name'])+' · '+esc(user['role'])+'</span></header>'+notice+body+'<div class="footer">Groundnut ERP · '+db_lbl+' database · 1 QTL = 100 KG</div></main>'
     else: content='<div class="login"><main>'+notice+body+'</main></div>'
     return '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Groundnut ERP</title><style>'+CSS+'</style><script>'+JS+'</script></head><body>'+content+'</body></html>'
 
@@ -687,13 +852,7 @@ def build_dashboard_pdf(c,user):
     f2=add_obj('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>')
     pages_id=len(objs)+1
     page_ids=[]
-    content_ids=[]
-    for p in pages:
-        stream='\n'.join(p).encode('latin-1','replace')
-        cid=len(objs)+2+len(pages)*2
-        content_ids.append((stream,None))
-    # Build page + content objects cleanly
-    objs.append('') # placeholder for Pages
+    objs.append('')
     for p in pages:
         stream='\n'.join(p)
         cid=add_obj(f'<< /Length {len(stream.encode("latin-1","replace"))} >>\nstream\n{stream}\nendstream')
@@ -786,18 +945,26 @@ class Handler(BaseHTTPRequestHandler):
                 if not r or not hmac.compare_digest(r['hash'],password_hash(get(f,'password'),r['salt'])):
                     time.sleep(.5); return self.login('Invalid username or password.',True)
                 if token: SESSIONS.pop(token,None)
-                t=secrets.token_urlsafe(32); SESSIONS[t]={'name':r['name'],'role':r['role'],'csrf':secrets.token_urlsafe(32),'expires':time.time()+12*3600}
+                t=secrets.token_urlsafe(32); SESSIONS[t]={'name':r['name'],'role':r['role'],'csrf':secrets.token_urlsafe(32),'expires':time.time()+12*3600,'used_tokens':set()}
                 return self.redirect('/dashboard',[('Set-Cookie',f'erp={t}; HttpOnly; SameSite=Strict; Path=/')])
             if not s or not hmac.compare_digest(get(f,'csrf'),s['csrf']): return self.output('Session expired or invalid request. Reload and sign in.',403)
             if u.path=='/logout':
                 SESSIONS.pop(token,None); return self.redirect('/',[('Set-Cookie','erp=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/')])
             if u.path!='/action': return self.output('Not found',404)
             dest={'purchase':'purchase','edit_purchase':'purchase','transfer':'raw','edit_transfer':'raw','production':'production','edit_production':'production','stock':'production','sale':'sales','edit_sale':'sales','void':'sales','payment':'ledger','edit_payment':'ledger','quote':'quotes','edit_quote':'quotes','send_quote':'quotes','user':'admin'}.get(get(f,'op'),'dashboard')
+            stoken=get(f,'submit_token')
+            used=s.setdefault('used_tokens',set())
+            if stoken:
+                if stoken in used:
+                    return self.redirect('/'+dest+'?'+urlencode({'msg':'Already submitted; duplicate request ignored.'}))
+                if len(used)>500: used.clear()
+                used.add(stoken)
             try:
                 with connect() as c:
                     c.execute('BEGIN IMMEDIATE'); msg=action(c,f,s)
                 return self.redirect('/'+dest+'?'+urlencode({'msg':msg}))
             except (ValueError,*INTEGRITY_ERRORS,OverflowError,OSError,smtplib.SMTPException) as e:
+                if stoken: used.discard(stoken)
                 return self.redirect('/'+dest+'?'+urlencode({'msg':str(e),'error':'1'}))
         except (ValueError,UnicodeError,cookies.CookieError): return self.output('Invalid request',400)
 
