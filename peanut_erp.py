@@ -17,7 +17,7 @@ except ImportError: pgdb=None
 DB=Path(os.environ.get('DB_PATH') or Path(__file__).resolve().with_name('peanut_erp.sqlite3'))
 DATABASE_URL=os.environ.get('DATABASE_URL','').strip()
 PORT=int(os.environ.get('PORT','8000'))
-PAGE_SIZE=10
+PAGE_SIZE=8
 SESSIONS={}
 DB_ERRORS=(sqlite3.Error,pgdb.Error) if pgdb else (sqlite3.Error,)
 INTEGRITY_ERRORS=(sqlite3.IntegrityError,pgdb.IntegrityError) if pgdb else (sqlite3.IntegrityError,)
@@ -601,13 +601,16 @@ def lot_picker_1000(c):
             f'<div class="lotlist">{"".join(items)}</div></div></div></label>')
 
 def filter_params(q):
+    def _pg(k): return max(1, int(get(q,k,'1'))) if get(q,k,'1').isdigit() else 1
     return {
         'f_lot': get(q,'f_lot'),
         'f_from': get(q,'f_from'),
         'f_to': get(q,'f_to'),
         'f_party': get(q,'f_party'),
         'f_product': get(q,'f_product'),
-        'p': max(1, int(get(q,'p','1'))) if get(q,'p','1').isdigit() else 1,
+        'p': _pg('p'),
+        'p2': _pg('p2'),
+        'p3': _pg('p3'),
     }
 
 def filter_bar(c,page,fp,show_lot=True,show_dates=True,party_label='',show_product=False,lots=None):
@@ -649,21 +652,30 @@ def paginate(records,page_num):
     start=(p-1)*PAGE_SIZE
     return records[start:start+PAGE_SIZE], p, pages, total
 
-def pager_html(page,fp,p,pages,total):
-    if total<=PAGE_SIZE and p==1:
-        return f'<div class="pager"><span class="muted">Showing {total} of {total} record(s)</span></div>'
-    base={k:v for k,v in fp.items() if k!='p' and v}
-    def link(pg,label,active=False):
-        qs=urlencode({**base,'p':pg})
-        cls='btn' if active else 'btn secondary'
-        return f'<a class="{cls}" href="/{page}?{qs}">{esc(label)}</a>'
-    btns=[]
-    if p>1: btns.append(link(p-1,'Prev'))
-    for pg in range(max(1,p-2), min(pages,p+2)+1):
-        btns.append(link(pg,str(pg),pg==p))
-    if p<pages: btns.append(link(p+1,'Next'))
+def pager_html(page,fp,p,pages,total,param='p'):
     start=(p-1)*PAGE_SIZE+1 if total else 0
     end=min(p*PAGE_SIZE,total)
+    if total<=PAGE_SIZE and p==1:
+        return f'<div class="pager"><span class="muted">Showing {start}–{end} of {total} record(s)</span></div>' if total else f'<div class="pager"><span class="muted">Showing 0 of 0 record(s)</span></div>'
+    base={k:v for k,v in fp.items() if k!=param and v and not (k in ('p','p2','p3') and v==1)}
+    def link(pg,label,active=False,disabled=False):
+        if disabled:
+            return f'<span class="btn secondary" style="opacity:.45;cursor:default">{esc(label)}</span>'
+        qs=urlencode({**base,param:pg})
+        cls='btn' if active else 'btn secondary'
+        return f'<a class="{cls}" href="/{page}?{qs}">{esc(label)}</a>'
+    btns=[link(p-1,'Previous',disabled=(p<=1))]
+    if pages<=9:
+        pgs=list(range(1,pages+1))
+    else:
+        pgs=sorted({1,pages,*range(max(1,p-2),min(pages,p+2)+1)})
+    prev_pg=0
+    for pg in pgs:
+        if prev_pg and pg>prev_pg+1:
+            btns.append('<span class="muted" style="padding:0 4px">…</span>')
+        btns.append(link(pg,str(pg),active=(pg==p)))
+        prev_pg=pg
+    btns.append(link(p+1,'Next',disabled=(p>=pages)))
     return f'<div class="pager"><span class="muted">Showing {start}–{end} of {total} record(s) (Page {p} of {pages})</span><div class="pages">{"".join(btns)}</div></div>'
 
 def totals_bar(items):
@@ -690,7 +702,7 @@ def purchase_table(c,user,fp):
     tbar=totals_bar([('Records',total),('Total Qty',qty(tot_g)),('Material Cost',money(tot_base)),('Transport',money(tot_tr)),('Total Amount',money(tot_amt)),('Paid',money(tot_paid)),('Due',money(tot_due))])
     return bar+tbar+table(headers,data,f_row)+pager_html('purchase',fp,p,pages,total)
 
-def stock_table(c,fp=None,sm=None):
+def stock_table(c,fp=None,sm=None,page_name='stock'):
     sm=sm or load_summary(c)
     all_rows=[]
     for l in sm['lots']:
@@ -700,9 +712,14 @@ def stock_table(c,fp=None,sm=None):
     if fp:
         all_rows=[r for r in all_rows if (not fp['f_lot'] or str(r[0])==fp['f_lot']) and (not fp['f_product'] or r[1]==fp['f_product'])]
     tot_rec=sum(r[2] for r in all_rows); tot_sol=sum(r[3] for r in all_rows); tot_av=sum(r[4] for r in all_rows)
-    disp=[[lotno(r[0]),PRODUCTS[r[1]],qty(r[2]),qty(r[3]),status(qty(r[4]))] for r in all_rows]
+    if fp:
+        page_rows,pg,pages,total=paginate(all_rows,fp['p'])
+        p_html=pager_html(page_name,fp,pg,pages,total)
+    else:
+        page_rows=all_rows; p_html=''
+    disp=[[lotno(r[0]),PRODUCTS[r[1]],qty(r[2]),qty(r[3]),status(qty(r[4]))] for r in page_rows]
     f_row=['Total','',qty(tot_rec),qty(tot_sol),status(qty(tot_av))]
-    return table(['Lot','Product','Received','Sold','Available'],disp,f_row)
+    return table(['Lot','Product','Received','Sold','Available'],disp,f_row)+p_html
 
 def sales_table(c,user,csrf,fp):
     recs=apply_filters(sales_rows(c),fp,party_keys=('customer','phone','email'),prod_key='product')
@@ -726,7 +743,7 @@ def sales_table(c,user,csrf,fp):
     tbar=totals_bar([('Matching Records',total),('Active Qty',qty(tot_g)),('Total Sales',money(tot_amt)),('Received',money(tot_paid)),('Balance',money(tot_bal))])
     return bar+tbar+table(['Invoice','Date','Customer','Contact','Lot','Product','Weight','Rate','Total','Initial receipt','Initial credit','Total received','Balance*','Status','Actions'],data,f_row)+pager_html('sales',fp,p,pages,total)+'<small>* Cancelled invoices are excluded from totals, outstanding balances, and reports.</small>'
 
-def ledger(c,k):
+def ledger(c,k,fp=None,param='p2'):
     rec=purchase_rows(c) if k=='purchase' else [r for r in sales_rows(c) if not r['voided']]; name='supplier' if k=='purchase' else 'customer'; agg={}
     pm=paid_map(c,k)
     for r in rec:
@@ -734,7 +751,12 @@ def ledger(c,k):
     tot_a=sum(v[0] for v in agg.values()); tot_p=sum(v[1] for v in agg.values())
     f_row=['Total',money(tot_a),money(tot_p),due(tot_a-tot_p)]
     ordered=sorted(agg.items(),key=lambda kv:(kv[1][0]-kv[1][1]==0,-(kv[1][0]-kv[1][1]),kv[0].lower()))
-    return rec,pm,table([name.title(),'Total','Paid / received','Outstanding'],[[esc(n),money(v[0]),money(v[1]),due(v[0]-v[1])] for n,v in ordered],f_row)
+    if fp:
+        page_ord,pg,pages,total=paginate(ordered,fp[param])
+        p_html=pager_html('ledger',fp,pg,pages,total,param)
+    else:
+        page_ord=ordered; p_html=''
+    return rec,pm,table([name.title(),'Total','Paid / received','Outstanding'],[[esc(n),money(v[0]),money(v[1]),due(v[0]-v[1])] for n,v in page_ord],f_row)+p_html
 
 def report_rows(c,sm=None):
     sm=sm or load_summary(c); out=[]
@@ -760,7 +782,7 @@ def render(c,page,user,csrf,q=None):
         metrics=[('Raw stock',qty(raw_tot)),('In production',qty(inprod_tot)),('Shingdana ready',qty(av['shingdana'])),('Fada ready',qty(av['fada'])),('Small peanuts ready',qty(av['kacchi_mungfali'])),('Total purchases',money(pur)),('Total sales',money(rev)),('Supplier payable',money(pur-pay)),('Customer receivable',money(rev-rec))]
         body='<div class="metrics">'+''.join(metric(k,v) for k,v in metrics)+'</div>'
         body+=panel('Quick actions','<div class="actions"><a class="btn" href="/purchase">+ New purchase</a><a class="btn" href="/raw">Shift to production</a><a class="btn" href="/sales">+ New sale</a><a class="btn" href="/quotes">Quotes</a><a class="btn secondary" href="/export?name=dashboard_pdf">Download PDF</a></div>')
-        body+=panel('Finished goods by lot',filter_bar(c,'dashboard',fp,show_dates=False,show_product=True,lots=ls)+stock_table(c,fp,sm))
+        body+=panel('Finished goods by lot',filter_bar(c,'dashboard',fp,show_dates=False,show_product=True,lots=ls)+stock_table(c,fp,sm,'dashboard'))
     elif page=='purchase':
         if edit_id:
             r=select_record(c,'purchases',edit_id)
@@ -779,7 +801,8 @@ def render(c,page,user,csrf,q=None):
             tot_g+=g; tot_used+=used
             data.append([lotno(l),qty(g),qty(used),status(qty(g-used)),f'<div class="bar"><i style="width:{100*used/g if g else 0:.1f}%"></i></div>'])
         raw_opts=[(l,lotno(l)+' · '+qty(sm['pur_g'].get(l,0)-sm['tr_g'].get(l,0)),'') for l in ls if sm['pur_g'].get(l,0)-sm['tr_g'].get(l,0)>0]
-        body+=panel('Shift to production / प्रोडक्शन में भेजें',form('transfer',csrf,dt()+sel('lot','Available raw lot',raw_opts)+weight()+field('machine','Machine / shift'),'Shift to production'))+panel('Raw material register',table(['Lot','Purchased','Shifted','Remaining','Processed share'],data,['Total',qty(tot_g),qty(tot_used),status(qty(tot_g-tot_used)),'']))
+        page_data,pd_p,pd_pages,pd_total=paginate(data,fp['p2'])
+        body+=panel('Shift to production / प्रोडक्शन में भेजें',form('transfer',csrf,dt()+sel('lot','Available raw lot',raw_opts)+weight()+field('machine','Machine / shift'),'Shift to production'))+panel('Raw material register',table(['Lot','Purchased','Shifted','Remaining','Processed share'],page_data,['Total',qty(tot_g),qty(tot_used),status(qty(tot_g-tot_used)),''])+pager_html('raw',fp,pd_p,pd_pages,pd_total,'p2'))
         trs=apply_filters(rows(c,'SELECT * FROM transfers ORDER BY id DESC'),fp,party_keys=('machine',))
         tot_tr=sum(tr['grams'] for tr in trs)
         page_trs,p,pages,total=paginate(trs,fp['p'])
@@ -804,7 +827,8 @@ def render(c,page,user,csrf,q=None):
         out_fields=''.join(field(k,label+' (QTL)','number','0','0.00001') for k,label in [('shingdana','Shingdana'),('fada','Fada'),('kacchi_mungfali','Small peanuts (Kacchi mungfali)'),('shells','Shells / छिलका'),('soil','Soil / मिट्टी'),('moisture','Moisture / नमी'),('waste','Other wastage')])
         chk='<label class="chk"><input type="checkbox" name="stock_now" value="1" checked>Immediately transfer finished goods to stock</label>'
         body+=panel('Record batch output / उत्पादन एंट्री',form('production',csrf,dt()+sel('transfer','Production batch',opts)+out_fields+field('expense','Processing expenses (₹)','number','0')+chk+'<div class="summary"></div>','Save output','production'))
-        body+=panel('Awaiting processing',table(['Batch','Lot','Date','Input','Machine'],[[batch(t['id']),lotno(t['lot']),t['day'],qty(t['grams']),esc(t['machine'])] for t in ts]))
+        page_ts,ts_p,ts_pages,ts_total=paginate(ts,fp['p2'])
+        body+=panel('Awaiting processing',table(['Batch','Lot','Date','Input','Machine'],[[batch(t['id']),lotno(t['lot']),t['day'],qty(t['grams']),esc(t['machine'])] for t in page_ts])+pager_html('production',fp,ts_p,ts_pages,ts_total,'p2'))
         all_prod=apply_filters(rows(c,'SELECT p.*,t.lot,t.grams,t.machine FROM production p JOIN transfers t ON t.id=p.transfer ORDER BY p.id DESC'),fp,party_keys=('machine',))
         sums={k:sum(r[k] for r in all_prod) for k in ('grams','shingdana','fada','kacchi_mungfali','shells','soil','moisture','waste','expense')}
         page_prod,p,pages,total=paginate(all_prod,fp['p'])
@@ -819,7 +843,7 @@ def render(c,page,user,csrf,q=None):
     elif page=='stock':
         sm=load_summary(c); ls=sm['lots']
         av={p:sum(sm['prod'].get(l,{}).get(p,0)-sm['sold'].get(l,{}).get(p,0) for l in ls) for p in PROD_COLS}
-        body='<div class="metrics">'+''.join(metric(PRODUCTS[p],qty(av[p])) for p in PROD_COLS)+'</div>'+panel('Lot-wise finished goods register',filter_bar(c,'stock',fp,show_dates=False,show_product=True,lots=ls)+stock_table(c,fp,sm))+'<div class="actions"><a class="btn" href="/sales">Create sale</a><a class="btn secondary" href="/quotes">Create quote</a></div>'
+        body='<div class="metrics">'+''.join(metric(PRODUCTS[p],qty(av[p])) for p in PROD_COLS)+'</div>'+panel('Lot-wise finished goods register',filter_bar(c,'stock',fp,show_dates=False,show_product=True,lots=ls)+stock_table(c,fp,sm,'stock'))+'<div class="actions"><a class="btn" href="/sales">Create sale</a><a class="btn secondary" href="/quotes">Create quote</a></div>'
     elif page=='sales':
         sm=load_summary(c); ls=sm['lots']
         if edit_id:
@@ -852,8 +876,8 @@ def render(c,page,user,csrf,q=None):
         if edit_id:
             r=select_record(c,'payments',edit_id)
             body+=panel(f'Edit payment #{r["id"]}',form('edit_payment',csrf,hidden('id',r['id'])+dt(r['day'])+field('amount','Payment (₹)','number',rupees_str(r['amount']))+field('note','Payment method / reference','text',r['note'])+'<a class="btn secondary" href="/ledger">Cancel</a>','Save changes'))
-        for k,title in [('purchase','Supplier payments / देनदारी'),('sale','Customer receipts / लेनदारी')]:
-            rs,pm,t=ledger(c,k); opts=[(r['id'],(purchase_no(r['id']) if k=='purchase' else inv(r['id']))+' · '+r['supplier' if k=='purchase' else 'customer']+' · Due '+money(r['total']-pm.get(r['id'],0)),'') for r in rs if r['total']>pm.get(r['id'],0)]
+        for k,title,prm in [('purchase','Supplier payments / देनदारी','p2'),('sale','Customer receipts / लेनदारी','p3')]:
+            rs,pm,t=ledger(c,k,fp,prm); opts=[(r['id'],(purchase_no(r['id']) if k=='purchase' else inv(r['id']))+' · '+r['supplier' if k=='purchase' else 'customer']+' · Due '+money(r['total']-pm.get(r['id'],0)),'') for r in rs if r['total']>pm.get(r['id'],0)]
             body+=panel(title,t+form('payment',csrf,hidden('kind',k)+dt()+sel('ref','Outstanding transaction',opts)+field('amount','Payment (₹)','number')+field('note','Payment method / reference'),'Record payment'))
         pay_recs=apply_filters(rows(c,'SELECT * FROM payments ORDER BY id DESC'),fp,lot_key=None,party_keys=('kind','note','actor'))
         tot_pay=sum(r['amount'] for r in pay_recs)
@@ -873,15 +897,17 @@ def render(c,page,user,csrf,q=None):
         tot_c=sum(r[1] for r in rr); tot_e=sum(r[2] for r in rr); tot_r=sum(r[3] for r in rr); tot_rem=sum(r[4] for r in rr); tot_d=sum(r[5] for r in rr)
         body='<div class="note">Final lot profit is shown only after all raw, production and finished goods are cleared. Open lots show sales less total recorded lot costs (not final profit). Shells, soil, moisture and wastage are treated as non-saleable.</div>'
         rf_row=['Total ('+str(len(rr))+')',money(tot_c),money(tot_e),money(tot_r),qty(tot_rem),money(tot_d),'']
-        body+=panel('Lot-wise profit & loss',filter_bar(c,'reports',fp,show_dates=False,lots=ls)+table(['Lot','Purchase cost','Processing','Sales','Remaining / in process','Sales less costs','Final P/L'],[[lotno(l),money(cost),money(exp),money(rev),qty(rem),money(diff),money(diff) if rem==0 else 'Open lot'] for l,cost,exp,rev,rem,diff in rr],rf_row))
+        page_rr,rp,rpages,rtotal=paginate(rr,fp['p'])
+        body+=panel('Lot-wise profit & loss',filter_bar(c,'reports',fp,show_dates=False,lots=ls)+table(['Lot','Purchase cost','Processing','Sales','Remaining / in process','Sales less costs','Final P/L'],[[lotno(l),money(cost),money(exp),money(rev),qty(rem),money(diff),money(diff) if rem==0 else 'Open lot'] for l,cost,exp,rev,rem,diff in page_rr],rf_row)+pager_html('reports',fp,rp,rpages,rtotal))
         body+=panel('Export registers','<div class="actions"><a class="btn" href="/export?name=dashboard_pdf">Dashboard PDF</a>'+''.join(f'<a class="btn secondary" href="/export?name={n}">{esc(n.title())} CSV</a>' for n in ('purchases','transfers','production','sales','quotes','payments','lots','stock','profit'))+'</div><small>All CSV exports use readable units (QTL / KG and Rupees ₹).</small>')
     elif page=='admin':
         if not is_admin: return panel('Access denied','Only admin can manage users.')
         users=rows(c,'SELECT name,role FROM users ORDER BY name')
         u_opts=[(u['name'],f"{u['name']} ({u['role']})",'') for u in users]
+        page_u,up,upages,utotal=paginate(users,fp['p2'])
         aud=rows(c,'SELECT * FROM audit ORDER BY id DESC LIMIT 200')
         page_aud,p,pages,total=paginate(aud,fp['p'])
-        body=panel('Change password',form('change_password',csrf,sel('name','Select user',u_opts,'admin')+field('password','New password (10+ characters)','password')+field('confirm_password','Confirm new password','password'),'Update password'))+panel('Create staff account',form('user',csrf,field('name','Username')+field('password','Password (10+ characters)','password'),'Create staff'))+panel('Users',table(['Username','Role'],[[esc(r['name']),esc(r['role'])] for r in users]))+panel('Audit history',table(['Time (UTC)','User','Action','Details'],[[r['stamp'],esc(r['actor']),esc(r['action']),esc(r['detail'])] for r in page_aud])+pager_html('admin',fp,p,pages,total))
+        body=panel('Change password',form('change_password',csrf,sel('name','Select user',u_opts,'admin')+field('password','New password (10+ characters)','password')+field('confirm_password','Confirm new password','password'),'Update password'))+panel('Create staff account',form('user',csrf,field('name','Username')+field('password','Password (10+ characters)','password'),'Create staff'))+panel('Users',table(['Username','Role'],[[esc(r['name']),esc(r['role'])] for r in page_u])+pager_html('admin',fp,up,upages,utotal,'p2'))+panel('Audit history',table(['Time (UTC)','User','Action','Details'],[[r['stamp'],esc(r['actor']),esc(r['action']),esc(r['detail'])] for r in page_aud])+pager_html('admin',fp,p,pages,total))
     return body
 
 def layout(page,body,user=None,csrf='',msg='',error=False):
