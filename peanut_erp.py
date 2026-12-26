@@ -710,6 +710,7 @@ def totals_bar(items):
 def purchase_table(c,user,fp):
     recs=apply_filters(purchase_rows(c),fp,party_keys=('supplier','material'))
     pm=paid_map(c,'purchase')
+    recs=sorted(recs,key=lambda r:(r['total']-pm.get(r['id'],0)==0,-(r['total']-pm.get(r['id'],0)),-r['total'],-r['id']))
     tot_g=sum(r['grams'] for r in recs); tot_base=sum(r['base'] for r in recs); tot_tr=sum(r['transport'] for r in recs)
     tot_amt=sum(r['total'] for r in recs); tot_paid=sum(pm.get(r['id'],0) for r in recs); tot_due=tot_amt-tot_paid
     page_recs,p,pages,total=paginate(recs,fp['p'])
@@ -737,6 +738,7 @@ def stock_table(c,fp=None,sm=None,page_name='stock'):
             if pr or sl: all_rows.append([l,p,pr,sl,pr-sl])
     if fp:
         all_rows=[r for r in all_rows if (not fp['f_lot'] or str(r[0])==fp['f_lot']) and (not fp['f_product'] or r[1]==fp['f_product'])]
+    all_rows.sort(key=lambda r:(r[4]==0,-r[4],-r[2],r[0]))
     tot_rec=sum(r[2] for r in all_rows); tot_sol=sum(r[3] for r in all_rows); tot_av=sum(r[4] for r in all_rows)
     if fp:
         page_rows,pg,pages,total=paginate(all_rows,fp['p'])
@@ -750,6 +752,7 @@ def stock_table(c,fp=None,sm=None,page_name='stock'):
 def sales_table(c,user,csrf,fp):
     recs=apply_filters(sales_rows(c),fp,party_keys=('customer','phone','email'),prod_key='product')
     pm=paid_map(c,'sale')
+    recs=sorted(recs,key=lambda r:(1 if r['voided'] else 0,0 if (not r['voided'] and r['total']-pm.get(r['id'],0)>0) else 1,-(0 if r['voided'] else r['total']-pm.get(r['id'],0)),-r['total'],-r['id']))
     active=[r for r in recs if not r['voided']]
     tot_g=sum(r['grams'] for r in active); tot_amt=sum(r['total'] for r in active)
     tot_paid=sum(pm.get(r['id'],0) for r in active); tot_bal=tot_amt-tot_paid
@@ -821,15 +824,20 @@ def render(c,page,user,csrf,q=None):
             body+=panel('Edit '+batch(r['id']),form('edit_transfer',csrf,hidden('id',r['id'])+dt(r['day'])+weight('Weight (QTL)',qtl_str(r['grams']))+field('machine','Machine / shift','text',r['machine'])+'<a class="btn secondary" href="/raw">Cancel</a>','Save changes'))
         sm=load_summary(c); ls=sm['lots']
         data=[]; tot_g=tot_used=0
+        raw_items=[]
         for l in ls:
             if fp['f_lot'] and str(l)!=fp['f_lot']: continue
             g=sm['pur_g'].get(l,0); used=sm['tr_g'].get(l,0)
             tot_g+=g; tot_used+=used
-            data.append([lotno(l),qty(g),qty(used),status(qty(g-used)),f'<div class="bar"><i style="width:{100*used/g if g else 0:.1f}%"></i></div>'])
+            raw_items.append((l,g,used,g-used))
+        raw_items.sort(key=lambda x:(x[3]==0,-x[3],-x[1],x[0]))
+        for l,g,used,rem in raw_items:
+            data.append([lotno(l),qty(g),qty(used),status(qty(rem)),f'<div class="bar"><i style="width:{100*used/g if g else 0:.1f}%"></i></div>'])
         raw_opts=[(l,lotno(l)+' · '+qty(sm['pur_g'].get(l,0)-sm['tr_g'].get(l,0)),'') for l in ls if sm['pur_g'].get(l,0)-sm['tr_g'].get(l,0)>0]
+        raw_opts.sort(key=lambda x:-(sm['pur_g'].get(x[0],0)-sm['tr_g'].get(x[0],0)))
         page_data,pd_p,pd_pages,pd_total=paginate(data,fp['p2'])
         body+=panel('Shift to production / प्रोडक्शन में भेजें',form('transfer',csrf,dt()+sel('lot','Available raw lot',raw_opts)+weight()+field('machine','Machine / shift'),'Shift to production'))+panel('Raw material register',table(['Lot','Purchased','Shifted','Remaining','Processed share'],page_data,['Total',qty(tot_g),qty(tot_used),status(qty(tot_g-tot_used)),''])+pager_html('raw',fp,pd_p,pd_pages,pd_total,'p2'))
-        trs=apply_filters(rows(c,'SELECT * FROM transfers ORDER BY id DESC'),fp,party_keys=('machine',))
+        trs=apply_filters(rows(c,'SELECT * FROM transfers ORDER BY grams DESC, id DESC'),fp,party_keys=('machine',))
         tot_tr=sum(tr['grams'] for tr in trs)
         page_trs,p,pages,total=paginate(trs,fp['p'])
         t_headers=['Batch','Lot','Date','Weight','Machine']
@@ -848,14 +856,14 @@ def render(c,page,user,csrf,q=None):
             prod_fields=''.join(field(k,label+' (QTL)','number',qtl_str(r[k]),'0.00001') for k,label in [('shingdana','Shingdana'),('fada','Fada'),('kacchi_mungfali','Small peanuts (Kacchi mungfali)'),('shells','Shells / छिलका'),('soil','Soil / मिट्टी'),('moisture','Moisture / नमी'),('waste','Other wastage')])
             stock_fld=dt(r['stocked'],'stocked','Stocked date') if r['stocked'] else ''
             body+=panel('Edit '+batch(r['transfer'])+' production',form('edit_production',csrf,hidden('id',r['id'])+dt(r['day'])+prod_fields+field('expense','Processing expenses (₹)','number',rupees_str(r['expense']))+stock_fld+'<div class="summary"></div><a class="btn secondary" href="/production">Cancel</a>','Save changes','production',extra_attrs=f'data-input="{tr["grams"]/100000}"'))
-        ts=rows(c,'SELECT t.* FROM transfers t LEFT JOIN production p ON p.transfer=t.id WHERE p.id IS NULL ORDER BY t.id')
+        ts=rows(c,'SELECT t.* FROM transfers t LEFT JOIN production p ON p.transfer=t.id WHERE p.id IS NULL ORDER BY t.grams DESC, t.id DESC')
         opts=[(t['id'],batch(t['id'])+' · '+lotno(t['lot'])+' · '+qty(t['grams']),f'data-weight="{t["grams"]/100000}"') for t in ts]
         out_fields=''.join(field(k,label+' (QTL)','number','0','0.00001') for k,label in [('shingdana','Shingdana'),('fada','Fada'),('kacchi_mungfali','Small peanuts (Kacchi mungfali)'),('shells','Shells / छिलका'),('soil','Soil / मिट्टी'),('moisture','Moisture / नमी'),('waste','Other wastage')])
         chk='<label class="chk"><input type="checkbox" name="stock_now" value="1" checked>Immediately transfer finished goods to stock</label>'
         body+=panel('Record batch output / उत्पादन एंट्री',form('production',csrf,dt()+sel('transfer','Production batch',opts)+out_fields+field('expense','Processing expenses (₹)','number','0')+chk+'<div class="summary"></div>','Save output','production'))
         page_ts,ts_p,ts_pages,ts_total=paginate(ts,fp['p2'])
         body+=panel('Awaiting processing',table(['Batch','Lot','Date','Input','Machine'],[[batch(t['id']),lotno(t['lot']),t['day'],qty(t['grams']),esc(t['machine'])] for t in page_ts])+pager_html('production',fp,ts_p,ts_pages,ts_total,'p2'))
-        all_prod=apply_filters(rows(c,'SELECT p.*,t.lot,t.grams,t.machine FROM production p JOIN transfers t ON t.id=p.transfer ORDER BY p.id DESC'),fp,party_keys=('machine',))
+        all_prod=apply_filters(rows(c,'SELECT p.*,t.lot,t.grams,t.machine FROM production p JOIN transfers t ON t.id=p.transfer ORDER BY t.grams DESC, p.id DESC'),fp,party_keys=('machine',))
         sums={k:sum(r[k] for r in all_prod) for k in ('grams','shingdana','fada','kacchi_mungfali','shells','soil','moisture','waste','expense')}
         page_prod,p,pages,total=paginate(all_prod,fp['p'])
         data=[]
@@ -884,7 +892,7 @@ def render(c,page,user,csrf,q=None):
             r=select_record(c,'quotes',edit_id)
             body+=panel('Edit '+quote_no(r['id']),form('edit_quote',csrf,hidden('id',r['id'])+dt(r['day'])+sel('lot','Lot number',lot_options(c),r['lot'])+field('customer','Customer name','text',r['customer'])+phone_field(r['phone'])+field('email','Customer email (optional)','email',r['email'],req=False)+sel('product','Product',[(p,n,'') for p,n in PRODUCTS.items()],r['product'])+sel('unit','Weight and rate unit',[('qtl','QTL / ₹ per quintal',''),('kg','KG / ₹ per kg','')],'kg')+weight('Weight in selected unit',f'{Decimal(r["grams"])/1000:.3f}'.rstrip('0').rstrip('.'))+field('rate','Rate (₹ in selected unit)','number',rupees_str(r['rate']))+field('notes','Notes (optional)','text',r['notes'],req=False)+'<a class="btn secondary" href="/quotes">Cancel</a>','Save changes'))
         body+=panel('Create quote / नया कोटेशन',form('quote',csrf,dt()+sel('lot','Lot number',lot_options(c))+field('customer','Customer name')+phone_field()+field('email','Customer email (optional)','email','',req=False)+sel('product','Product',[(p,n,'') for p,n in PRODUCTS.items()])+sel('unit','Weight and rate unit',[('qtl','QTL / ₹ per quintal',''),('kg','KG / ₹ per kg','')],'qtl')+weight('Weight in selected unit')+field('rate','Rate (₹ in selected unit)','number')+field('notes','Notes (optional)','text','',req=False)+'<div class="summary"></div>','Save quote','quote'))
-        q_recs=apply_filters(rows(c,'SELECT * FROM quotes ORDER BY id DESC'),fp,party_keys=('customer','phone','email','notes'),prod_key='product')
+        q_recs=apply_filters(rows(c,'SELECT * FROM quotes ORDER BY total DESC, id DESC'),fp,party_keys=('customer','phone','email','notes'),prod_key='product')
         tot_g=sum(r['grams'] for r in q_recs); tot_amt=sum(r['total'] for r in q_recs)
         page_q,p,pages,total=paginate(q_recs,fp['p'])
         q_data=[]
@@ -905,7 +913,7 @@ def render(c,page,user,csrf,q=None):
         for k,title,prm in [('purchase','Supplier payments / देनदारी','p2'),('sale','Customer receipts / लेनदारी','p3')]:
             rs,pm,t=ledger(c,k,fp,prm); opts=[(r['id'],(purchase_no(r['id']) if k=='purchase' else inv(r['id']))+' · '+r['supplier' if k=='purchase' else 'customer']+' · Due '+money(r['total']-pm.get(r['id'],0)),'') for r in rs if r['total']>pm.get(r['id'],0)]
             body+=panel(title,t+form('payment',csrf,hidden('kind',k)+dt()+sel('ref','Outstanding transaction',opts)+field('amount','Payment (₹)','number')+field('note','Payment method / reference'),'Record payment'))
-        pay_recs=apply_filters(rows(c,'SELECT * FROM payments ORDER BY id DESC'),fp,lot_key=None,party_keys=('kind','note','actor'))
+        pay_recs=apply_filters(rows(c,'SELECT * FROM payments ORDER BY amount DESC, id DESC'),fp,lot_key=None,party_keys=('kind','note','actor'))
         tot_pay=sum(r['amount'] for r in pay_recs)
         page_pay,p,pages,total=paginate(pay_recs,fp['p'])
         p_headers=['Date','Type','Reference','Amount','Note','Recorded by']
@@ -974,6 +982,7 @@ def render(c,page,user,csrf,q=None):
         body+=panel('Staff ledger',st_fbar+tbar_st+table(e_headers,e_rows,e_foot)+pager_html('staff',fp,ep,epages,etotal,'p'))
     elif page=='reports':
         rr=[r for r in report_rows(c) if not fp['f_lot'] or str(r[0])==fp['f_lot']]
+        rr.sort(key=lambda r:(r[4]==0,-r[4],-r[1],r[0]))
         tot_c=sum(r[1] for r in rr); tot_e=sum(r[2] for r in rr); tot_r=sum(r[3] for r in rr); tot_rem=sum(r[4] for r in rr); tot_d=sum(r[5] for r in rr)
         body='<div class="note">Final lot profit is shown only after all raw, production and finished goods are cleared. Open lots show sales less total recorded lot costs (not final profit). Shells, soil, moisture and wastage are treated as non-saleable.</div>'
         rf_row=['Total ('+str(len(rr))+')',money(tot_c),money(tot_e),money(tot_r),qty(tot_rem),money(tot_d),'']
