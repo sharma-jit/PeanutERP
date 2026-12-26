@@ -1087,16 +1087,23 @@ def render(c,page,user,csrf,q=None):
         rf_row=['Total ('+str(len(rr))+')',money(tot_c),money(tot_e),money(tot_r),qty(tot_rem),money(tot_d),'']
         page_rr,rp,rpages,rtotal=paginate(rr,fp['p'])
         body+=panel('Lot-wise profit & loss',filter_bar(c,'reports',fp,show_dates=False,lots=ls)+table(['Lot','Purchase cost','Processing','Sales','Remaining / in process','Sales less costs','Final P/L'],[[lotno(l),money(cost),money(exp),money(rev),qty(rem),money(diff),money(diff) if rem==0 else 'Open lot'] for l,cost,exp,rev,rem,diff in page_rr],rf_row)+pager_html('reports',fp,rp,rpages,rtotal))
-        all_clients=sorted({
-            *(r[0].strip() for r in rows(c,'SELECT DISTINCT supplier FROM purchases') if r[0] and r[0].strip()),
-            *(r[0].strip() for r in rows(c,'SELECT DISTINCT customer FROM sales') if r[0] and r[0].strip()),
-            *(r[0].strip() for r in rows(c,'SELECT DISTINCT customer FROM quotes') if r[0] and r[0].strip()),
-            *(r[0].strip() for r in rows(c,'SELECT DISTINCT staff_name FROM staff_ledger') if r[0] and r[0].strip()),
-        },key=str.lower)
-        c_items=['<div class="lotopt avail sel" data-val="" data-label="all clients" data-text="All clients"><span>All clients</span><small>Everyone</small></div>']+[
-            f'<div class="lotopt avail" data-val="{esc(nm)}" data-label="{esc(nm.lower())}" data-text="{esc(nm)}"><span>{esc(nm)}</span></div>'
-            for nm in all_clients
-        ]
+        cli_lots={}
+        cli_staff=set()
+        for r in rows(c,'SELECT DISTINCT supplier,lot FROM purchases'):
+            if r[0] and r[0].strip(): cli_lots.setdefault(r[0].strip(),set()).add(r[1])
+        for r in rows(c,'SELECT DISTINCT customer,lot FROM sales'):
+            if r[0] and r[0].strip(): cli_lots.setdefault(r[0].strip(),set()).add(r[1])
+        for r in rows(c,'SELECT DISTINCT customer,lot FROM quotes'):
+            if r[0] and r[0].strip(): cli_lots.setdefault(r[0].strip(),set()).add(r[1])
+        for r in rows(c,'SELECT DISTINCT staff_name FROM staff_ledger'):
+            if r[0] and r[0].strip(): cli_staff.add(r[0].strip())
+        all_clients=sorted(set(cli_lots.keys())|cli_staff,key=str.lower)
+        c_items=['<div class="lotopt avail sel" data-val="" data-label="all clients" data-text="All clients"><span>All clients</span><small>Everyone</small></div>']
+        for nm in all_clients:
+            lots_sorted=sorted(cli_lots.get(nm,set()))
+            lot_txt=', '.join(lotno(l) for l in lots_sorted) if lots_sorted else 'Staff'
+            disp=f'{nm} - {lot_txt}'
+            c_items.append(f'<div class="lotopt avail" data-val="{esc(nm)}" data-label="{esc(disp.lower())}" data-text="{esc(disp)}"><span>{esc(disp)}</span></div>')
         cli_picker=(f'<label>Select client / party (searchable)<div class="lotpicker" data-clientpicker>'
                     f'<input type="hidden" id="exp_client" value="">'
                     f'<button type="button" class="lotbtn"><span>All clients</span><small>▼</small></button>'
