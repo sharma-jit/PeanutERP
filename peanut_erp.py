@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS production(id INTEGER PRIMARY KEY AUTOINCREMENT, tran
 CREATE TABLE IF NOT EXISTS sales(id INTEGER PRIMARY KEY AUTOINCREMENT, lot INTEGER NOT NULL REFERENCES lots(id), day TEXT NOT NULL, customer TEXT NOT NULL, phone TEXT NOT NULL DEFAULT '', email TEXT NOT NULL DEFAULT '', product TEXT NOT NULL CHECK(product IN ('shingdana','fada','kacchi_mungfali')), grams INTEGER NOT NULL CHECK(grams>0), rate INTEGER NOT NULL, total INTEGER NOT NULL, actor TEXT NOT NULL, initial_paid INTEGER NOT NULL, voided TEXT, reason TEXT);
 CREATE TABLE IF NOT EXISTS payments(id INTEGER PRIMARY KEY AUTOINCREMENT, day TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('purchase','sale')), ref INTEGER NOT NULL, amount INTEGER NOT NULL CHECK(amount>0), note TEXT NOT NULL, actor TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS quotes(id INTEGER PRIMARY KEY AUTOINCREMENT, day TEXT NOT NULL, lot INTEGER NOT NULL REFERENCES lots(id), source_purchase INTEGER REFERENCES purchases(id), customer TEXT NOT NULL, phone TEXT NOT NULL DEFAULT '', email TEXT NOT NULL DEFAULT '', product TEXT NOT NULL CHECK(product IN ('shingdana','fada','kacchi_mungfali')), grams INTEGER NOT NULL CHECK(grams>0), rate INTEGER NOT NULL, total INTEGER NOT NULL, notes TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'Draft', sent_at TEXT, actor TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS staff_accounts(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, phone TEXT NOT NULL DEFAULT '', email TEXT NOT NULL DEFAULT '', address TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, actor TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS staff_ledger(id INTEGER PRIMARY KEY AUTOINCREMENT, day TEXT NOT NULL, staff_name TEXT NOT NULL, phone TEXT NOT NULL DEFAULT '', email TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL CHECK(kind IN ('received','paid')), amount INTEGER NOT NULL CHECK(amount>0), note TEXT NOT NULL DEFAULT '', actor TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, stamp TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, actor TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL);
 '''
@@ -56,6 +57,7 @@ CREATE TABLE IF NOT EXISTS production(id SERIAL PRIMARY KEY, transfer INTEGER NO
 CREATE TABLE IF NOT EXISTS sales(id SERIAL PRIMARY KEY, lot INTEGER NOT NULL REFERENCES lots(id), day TEXT NOT NULL, customer TEXT NOT NULL, phone TEXT NOT NULL DEFAULT '', email TEXT NOT NULL DEFAULT '', product TEXT NOT NULL CHECK(product IN ('shingdana','fada','kacchi_mungfali')), grams BIGINT NOT NULL CHECK(grams>0), rate BIGINT NOT NULL, total BIGINT NOT NULL, actor TEXT NOT NULL, initial_paid BIGINT NOT NULL, voided TEXT, reason TEXT);
 CREATE TABLE IF NOT EXISTS payments(id SERIAL PRIMARY KEY, day TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('purchase','sale')), ref INTEGER NOT NULL, amount BIGINT NOT NULL CHECK(amount>0), note TEXT NOT NULL, actor TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS quotes(id SERIAL PRIMARY KEY, day TEXT NOT NULL, lot INTEGER NOT NULL REFERENCES lots(id), source_purchase INTEGER REFERENCES purchases(id), customer TEXT NOT NULL, phone TEXT NOT NULL DEFAULT '', email TEXT NOT NULL DEFAULT '', product TEXT NOT NULL CHECK(product IN ('shingdana','fada','kacchi_mungfali')), grams BIGINT NOT NULL CHECK(grams>0), rate BIGINT NOT NULL, total BIGINT NOT NULL, notes TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'Draft', sent_at TEXT, actor TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS staff_accounts(id SERIAL PRIMARY KEY, name TEXT NOT NULL UNIQUE, phone TEXT NOT NULL DEFAULT '', email TEXT NOT NULL DEFAULT '', address TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS'), actor TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS staff_ledger(id SERIAL PRIMARY KEY, day TEXT NOT NULL, staff_name TEXT NOT NULL, phone TEXT NOT NULL DEFAULT '', email TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL CHECK(kind IN ('received','paid')), amount BIGINT NOT NULL CHECK(amount>0), note TEXT NOT NULL DEFAULT '', actor TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit(id SERIAL PRIMARY KEY, stamp TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS'), actor TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL);
 '''
@@ -172,6 +174,14 @@ def migrate(c):
         c.execute('ALTER TABLE sales_new RENAME TO sales')
         c.execute('PRAGMA foreign_keys=ON')
 
+def sync_staff_accounts(c):
+    existing={r['name'].strip().lower() for r in rows(c,'SELECT name FROM staff_accounts')}
+    for r in rows(c,'SELECT staff_name,phone,email,actor FROM staff_ledger ORDER BY id DESC'):
+        nm=r['staff_name'].strip()
+        if nm and nm.lower() not in existing:
+            c.execute('INSERT INTO staff_accounts(name,phone,email,address,actor) VALUES(?,?,?,?,?)',(nm,r['phone'],r['email'],'',r['actor']))
+            existing.add(nm.lower())
+
 def init():
     with connect() as c:
         if DATABASE_URL:
@@ -182,6 +192,7 @@ def init():
         else:
             c.executescript(SCHEMA)
             migrate(c)
+        sync_staff_accounts(c)
         if not c.execute('SELECT 1 FROM users').fetchone():
             env_pw=os.environ.get('ADMIN_PASSWORD','')
             if env_pw:
@@ -297,7 +308,7 @@ def day(f,key='day'):
     return d
 
 def select_record(c,table,i):
-    assert table in ('lots','purchases','transfers','production','sales','payments','quotes','staff_ledger')
+    assert table in ('lots','purchases','transfers','production','sales','payments','quotes','staff_ledger','staff_accounts')
     r=c.execute(f'SELECT * FROM {table} WHERE id=?',(i,)).fetchone()
     if not r: raise ValueError('Record not found.')
     return r
@@ -521,19 +532,40 @@ def action(c,f,user):
         if s['voided']: raise ValueError('Invoice already cancelled.')
         if paid(c,'sale',i): raise ValueError('Paid invoices cannot be cancelled in this version; refund and credit-note handling is not implemented.')
         c.execute('UPDATE sales SET voided=?,reason=? WHERE id=?',(today_iso(),reason,i)); audit(c,a,op,inv(i)+': '+reason); return 'Invoice cancelled, stock restored and receivable removed. Enter replacement sale if needed.'
+    if op=='staff_account':
+        sname=required(f,'staff_name'); phone=phone_val(f,True); email=email_val(f); address=get(f,'address')
+        if c.execute('SELECT 1 FROM staff_accounts WHERE LOWER(name)=LOWER(?)',(sname,)).fetchone():
+            raise ValueError(f'Account "{sname}" already exists. Click on the name in the list to open its Khata.')
+        i=c.execute('INSERT INTO staff_accounts(name,phone,email,address,actor) VALUES(?,?,?,?,?)',(sname,phone,email,address,a)).lastrowid
+        audit(c,a,op,f'{sname} #{i}'); return f'Khata created for {sname}.'
+    if op=='edit_staff_account':
+        require_admin(role); i=int(get(f,'id')); old=select_record(c,'staff_accounts',i)
+        sname=required(f,'staff_name'); phone=phone_val(f,True); email=email_val(f); address=get(f,'address')
+        dup=c.execute('SELECT id FROM staff_accounts WHERE LOWER(name)=LOWER(?) AND id<>?',(sname,i)).fetchone()
+        if dup: raise ValueError(f'Another account named "{sname}" already exists.')
+        c.execute('UPDATE staff_accounts SET name=?,phone=?,email=?,address=? WHERE id=?',(sname,phone,email,address,i))
+        if old['name']!=sname:
+            c.execute('UPDATE staff_ledger SET staff_name=?,phone=?,email=? WHERE LOWER(staff_name)=LOWER(?)',(sname,phone,email,old['name']))
+        audit(c,a,op,f'{sname} #{i}'); return f'{sname} details updated.'
     if op=='staff_entry':
-        d=day(f); sname=required(f,'staff_name'); phone=phone_val(f,True); email=email_val(f); kind=get(f,'kind'); amt=cash(get(f,'amount')); note=get(f,'note')
+        d=day(f); sname=required(f,'staff_name'); phone=get(f,'phone'); email=email_val(f); kind=get(f,'kind'); amt=cash(get(f,'amount')); note=get(f,'note')
         if kind not in ('received','paid'): raise ValueError('Select Received or Send / Paid.')
         if amt<=0: raise ValueError('Amount must be positive.')
+        acc=c.execute('SELECT * FROM staff_accounts WHERE LOWER(name)=LOWER(?)',(sname,)).fetchone()
+        if acc:
+            sname=acc['name']; phone=phone or acc['phone']; email=email or acc['email']
+        else:
+            phone=phone_val(f,True)
+            c.execute('INSERT INTO staff_accounts(name,phone,email,address,actor) VALUES(?,?,?,?,?)',(sname,phone,email,'',a))
         i=c.execute('INSERT INTO staff_ledger(day,staff_name,phone,email,kind,amount,note,actor) VALUES(?,?,?,?,?,?,?,?)',(d,sname,phone,email,kind,amt,note,a)).lastrowid
-        audit(c,a,op,f'{sname} ({kind}) #{i}'); return f'Staff entry saved for {sname}.'
+        audit(c,a,op,f'{sname} ({kind}) #{i}'); return f'Entry saved for {sname}.'
     if op=='edit_staff_entry':
-        require_admin(role); i=int(get(f,'id')); select_record(c,'staff_ledger',i)
-        d=day(f); sname=required(f,'staff_name'); phone=phone_val(f,True); email=email_val(f); kind=get(f,'kind'); amt=cash(get(f,'amount')); note=get(f,'note')
+        require_admin(role); i=int(get(f,'id')); old=select_record(c,'staff_ledger',i)
+        d=day(f); sname=required(f,'staff_name'); phone=get(f,'phone') or old['phone']; email=email_val(f) or old['email']; kind=get(f,'kind'); amt=cash(get(f,'amount')); note=get(f,'note')
         if kind not in ('received','paid'): raise ValueError('Select Received or Send / Paid.')
         if amt<=0: raise ValueError('Amount must be positive.')
         c.execute('UPDATE staff_ledger SET day=?,staff_name=?,phone=?,email=?,kind=?,amount=?,note=? WHERE id=?',(d,sname,phone,email,kind,amt,note,i))
-        audit(c,a,op,f'{sname} ({kind}) #{i}'); return 'Staff entry updated.'
+        audit(c,a,op,f'{sname} ({kind}) #{i}'); return 'Entry updated.'
     if op=='user':
         require_admin(role)
         name=required(f,'name').lower()
@@ -551,7 +583,7 @@ def action(c,f,user):
         audit(c,a,op,target); return f'Password updated for {target}.'
     raise ValueError('Unknown operation.')
 
-CSS="""*{box-sizing:border-box}html,body{max-width:100%;overflow-x:hidden}body{margin:0;background:#f3f5f0;color:#172d25;font:15px system-ui,sans-serif}body.login-bg{min-height:100vh;background-color:#2b1f14;background-image:linear-gradient(135deg,rgba(24,59,48,.78),rgba(66,43,22,.72)),url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120' viewBox='0 0 120 120'%3E%3Cg fill='none' stroke='%23e8c48e' stroke-opacity='0.28' stroke-width='2'%3E%3Cpath d='M22 30c-8-10 4-22 14-14 6 5 10 1 16-4 10-8 22 4 14 14-5 6-1 10 4 16 8 10-4 22-14 14-6-5-10-1-16 4-10 8-22-4-14-14 5-6 1-10-4-16z'/%3E%3Ccircle cx='34' cy='26' r='3' fill='%23e8c48e' fill-opacity='.18'/%3E%3Ccircle cx='50' cy='42' r='3' fill='%23e8c48e' fill-opacity='.18'/%3E%3Cpath d='M82 88c-6-8 3-16 10-10 4 4 8 1 12-3 8-6 16 3 10 10-4 4-1 8 3 12 6 8-3 16-10 10-4-4-8-1-12 3-8 6-16-3-10-10 4-4 1-8-3-12z'/%3E%3Cpath d='M16 94c-5-7 3-15 10-9 5 4 9 0 13-3 7-5 15 3 9 10-4 5 0 9 3 13 5 7-3 15-10 9-5-4-9 0-13 3-7 5-15-3-9-10 4-5 0-9-3-13z'/%3E%3Ccircle cx='96' cy='24' r='2.5' fill='%23e8c48e' fill-opacity='.2'/%3E%3Cpath d='M80 18c8-6 18 2 14 12-2 5-8 8-13 5-5-3-7-12-1-17z'/%3E%3C/g%3E%3C/svg%3E");background-size:auto,140px 140px;display:flex;align-items:center;justify-content:center;padding:16px}a{color:inherit;text-decoration:none}aside{position:fixed;inset:0 auto 0 0;width:240px;background:#183b30;color:#eef6ee;padding:24px 14px;overflow:auto;z-index:50}.brandbar{display:flex;align-items:center;justify-content:space-between;gap:8px}.brand{font-size:23px;font-weight:800;padding:0 12px 26px;letter-spacing:-.7px}.brand small{display:block;color:#a7c1b3;font-size:12px;letter-spacing:0;font-weight:400;margin-top:4px}.menutoggle{display:none;background:#355b49;color:#fff;border:0;border-radius:8px;padding:8px 12px;font-weight:700;cursor:pointer}nav a{display:block;padding:11px 12px;border-radius:8px;color:#cfdfd6;margin:2px 0}nav a:hover,nav .active{background:#355b49;color:#fff}main{margin-left:240px;padding:24px 24px;max-width:calc(100vw - 240px);min-width:0;overflow-x:hidden}header{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:24px;flex-wrap:wrap}h1{font-size:30px;letter-spacing:-1px;margin:0}h2{font-size:19px;margin:0 0 16px}h3{font-size:16px}.muted,small{color:#647869}.panel,.metric{background:#fff;border:1px solid #dce5dc;border-radius:14px;padding:20px;box-shadow:0 3px 12px #173b3008;margin-bottom:20px;min-width:0}.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px}.metric strong{display:block;font-size:25px;margin-top:9px;letter-spacing:-.6px}.metric{border-top:4px solid #48805c}form.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:14px;align-items:end}form.grid>*{min-width:0}form.filterbar{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;align-items:end;background:#f7faf6;border:1px solid #dce5dc;border-radius:10px;padding:12px;margin-bottom:14px}label{display:grid;font-size:13px;font-weight:650;gap:6px;min-width:0}label.chk{display:flex;align-items:center;gap:8px;min-height:40px}label.chk input{width:auto;min-height:auto}input,select,button{font:inherit;border-radius:8px;min-height:40px;padding:9px 11px}input,select{width:100%;border:1px solid #cbd8cb;background:#fbfcfa;color:#172d25}button,.btn{background:#246247;color:white;border:0;font-weight:650;cursor:pointer;border-radius:8px;padding:10px 14px;display:inline-block}button:hover,.btn:hover{background:#173e2c}button:disabled{opacity:.6;cursor:wait}.secondary{background:#e6eee5;color:#274435}.danger{background:#a74336}.tablewrap{overflow:auto}table{width:100%;border-collapse:collapse;text-align:left;white-space:nowrap;font-size:13px}th{background:#edf3eb;color:#496452;font-weight:700;padding:12px 10px}td{border-bottom:1px solid #e6ece6;padding:12px 10px}tr:last-child td{border-bottom:0}tr.totals td{background:#eef4ec;font-weight:750;border-top:2px solid #c9d8c9;color:#172d25}.note{background:#eaf4e9;border-left:4px solid #438058;padding:12px 16px;border-radius:8px;margin:0 0 20px}.error{background:#fbeae6;border-color:#b34b3a}.toast{position:fixed;top:20px;right:20px;z-index:200;display:flex;align-items:flex-start;gap:12px;width:min(410px,calc(100vw - 28px));background:#fff;color:#172d25;padding:14px 14px 18px;border-radius:14px;box-shadow:0 16px 40px rgba(23,45,37,.18),0 2px 8px rgba(0,0,0,.06);border:1px solid #d5e5d8;font-size:14px;overflow:hidden;animation:toastIn .28s cubic-bezier(.2,.8,.2,1)}.toast .tic{flex:0 0 32px;height:32px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:#e4f5ea;color:#1b6b3e;font-weight:800;font-size:16px}.toast .tbody{flex:1;min-width:0}.toast .tbody strong{display:block;font-size:13px;color:#1b6b3e;margin-bottom:2px;letter-spacing:.2px}.toast .tbody span{display:block;color:#274435;font-weight:500;line-height:1.35;word-break:break-word}.toast .tbar{position:absolute;left:0;bottom:0;height:3.5px;width:100%;background:#2d9d62;transform-origin:left;animation:toastBar 4.5s linear forwards}.toast.err{border-color:#f0c7c0}.toast.err .tic{background:#fbeae6;color:#b33025}.toast.err .tbody strong{color:#b33025}.toast.err .tbar{background:#c94032}.toast button{min-height:auto;padding:2px 7px;background:transparent;color:#7a8d80;font-size:18px;line-height:1;border-radius:6px}.toast button:hover{color:#172d25;background:#eef3ee}.toast.hide{opacity:0;transform:translateX(20px);transition:all .25s ease}@keyframes toastIn{from{opacity:0;transform:translateX(24px)}to{opacity:1;transform:translateX(0)}}@keyframes toastBar{from{transform:scaleX(1)}to{transform:scaleX(0)}}.m-red strong{color:#b33025}.m-green strong{color:#1b6b3e}.expgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px;align-items:end;margin-bottom:14px}.status{font-weight:650;color:#246247}.warning{color:#a25022}.st-red{color:#b33025;font-weight:750;background:#fbeae6;padding:3px 8px;border-radius:6px;display:inline-block}.st-green{color:#1b6b3e;font-weight:750;background:#eaf4e9;padding:3px 8px;border-radius:6px;display:inline-block}.inline{display:flex;gap:8px;align-items:center}.inline input{min-width:130px}.pctbox{display:flex;align-items:stretch;border:1px solid #cbd8cb;border-radius:8px;background:#fbfcfa;overflow:hidden}.pctbox input{border:0;border-radius:0;background:transparent}.pctbox span{display:flex;align-items:center;padding:0 12px;background:#edf3eb;color:#274435;font-weight:750;border-left:1px solid #cbd8cb}.pwbox{display:flex;align-items:stretch;border:1px solid #cbd8cb;border-radius:8px;background:#fbfcfa;overflow:hidden}.pwbox input{border:0;border-radius:0;background:transparent;flex:1;min-width:0}.pwbox button.eye{width:auto!important;min-height:40px;padding:0 12px;background:transparent;color:#496452;border:0;border-left:1px solid #e1eae1;border-radius:0;display:flex;align-items:center;justify-content:center;cursor:pointer}.pwbox button.eye:hover{background:#edf3eb;color:#173e2c}.login{width:100%;max-width:420px;margin:0 auto}.login .panel{background:rgba(255,255,255,.96);backdrop-filter:blur(6px);border:1px solid #e5d4b7;box-shadow:0 20px 50px rgba(0,0,0,.35);padding:28px}.login main{margin:0;padding:0}.login label{margin-bottom:15px}.login button{width:100%}.actions{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}.summary{background:#eaf4e9;border-radius:8px;padding:10px;align-self:stretch;color:#21492f;font-weight:650}.totalsbar{display:flex;flex-wrap:wrap;gap:14px;background:#f4f8f3;border:1px solid #dce5dc;border-radius:8px;padding:10px 14px;margin-bottom:12px;font-size:13px}.totalsbar span b{color:#172d25}.pager{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-top:12px;font-size:13px}.pager .pages{display:flex;gap:6px;flex-wrap:wrap}.pager .btn{padding:6px 11px;min-height:auto;font-size:13px}.lotpicker{position:relative}.lotbtn{width:100%;text-align:left;background:#eaf4e9;color:#173e2c;border:1px solid #b8d3be;display:flex;justify-content:space-between;align-items:center}.lotbtn:hover{background:#dcebdd}.lotmenu{display:none;position:absolute;left:0;right:0;top:100%;margin-top:4px;background:#fff;border:1px solid #cbd8cb;border-radius:10px;box-shadow:0 10px 26px #0002;z-index:40;padding:8px}.lotmenu.open{display:block}.lotlist{max-height:230px;overflow:auto;margin-top:6px;display:grid;gap:3px}.lotopt{padding:7px 10px;border-radius:6px;font-size:13px;font-weight:600;display:flex;justify-content:space-between}.lotopt.avail{background:#eaf4e9;color:#1e563b;cursor:pointer}.lotopt.avail:hover{background:#d4ead4}.lotopt.prod{background:#fbeae6;color:#a74336;cursor:not-allowed;opacity:.88}.lotopt.sel{outline:2px solid #246247}.bar{height:10px;background:#e6eee5;border-radius:20px;overflow:hidden}.bar i{display:block;height:100%;background:#548569}.footer{font-size:12px;color:#839184;padding:20px 0}.logout{margin-top:20px}.logout button{background:#355b49;width:100%}@media(max-width:760px){aside{position:sticky;top:0;width:100%;padding:10px 14px;box-shadow:0 2px 10px rgba(0,0,0,.18)}.brand{padding:0;font-size:19px}.brand small{display:none}.menutoggle{display:inline-flex;align-items:center;gap:6px}aside nav,aside .logout{display:none}aside.open nav{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:12px}aside.open .logout{display:block;margin:10px 0 4px}nav a{white-space:normal;text-align:center;font-size:13px;padding:10px 8px;background:#244b3d}nav a.active{background:#48805c}main{margin:0;padding:16px 12px;max-width:100%}h1{font-size:22px}.metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.metric{padding:14px}.metric strong{font-size:20px}form.grid{grid-template-columns:1fr}.panel{padding:14px}}@media print{aside,.actions,form,button,header .muted,.pager{display:none}main{margin:0;padding:0}.panel{box-shadow:none}}"""
+CSS="""*{box-sizing:border-box}html,body{max-width:100%;overflow-x:hidden}body{margin:0;background:#f3f5f0;color:#172d25;font:15px system-ui,sans-serif}body.login-bg{min-height:100vh;background-color:#2b1f14;background-image:linear-gradient(135deg,rgba(24,59,48,.78),rgba(66,43,22,.72)),url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120' viewBox='0 0 120 120'%3E%3Cg fill='none' stroke='%23e8c48e' stroke-opacity='0.28' stroke-width='2'%3E%3Cpath d='M22 30c-8-10 4-22 14-14 6 5 10 1 16-4 10-8 22 4 14 14-5 6-1 10 4 16 8 10-4 22-14 14-6-5-10-1-16 4-10 8-22-4-14-14 5-6 1-10-4-16z'/%3E%3Ccircle cx='34' cy='26' r='3' fill='%23e8c48e' fill-opacity='.18'/%3E%3Ccircle cx='50' cy='42' r='3' fill='%23e8c48e' fill-opacity='.18'/%3E%3Cpath d='M82 88c-6-8 3-16 10-10 4 4 8 1 12-3 8-6 16 3 10 10-4 4-1 8 3 12 6 8-3 16-10 10-4-4-8-1-12 3-8 6-16-3-10-10 4-4 1-8-3-12z'/%3E%3Cpath d='M16 94c-5-7 3-15 10-9 5 4 9 0 13-3 7-5 15 3 9 10-4 5 0 9 3 13 5 7-3 15-10 9-5-4-9 0-13 3-7 5-15-3-9-10 4-5 0-9-3-13z'/%3E%3Ccircle cx='96' cy='24' r='2.5' fill='%23e8c48e' fill-opacity='.2'/%3E%3Cpath d='M80 18c8-6 18 2 14 12-2 5-8 8-13 5-5-3-7-12-1-17z'/%3E%3C/g%3E%3C/svg%3E");background-size:auto,140px 140px;display:flex;align-items:center;justify-content:center;padding:16px}a{color:inherit;text-decoration:none}aside{position:fixed;inset:0 auto 0 0;width:240px;background:#183b30;color:#eef6ee;padding:24px 14px;overflow:auto;z-index:50}.brandbar{display:flex;align-items:center;justify-content:space-between;gap:8px}.brand{font-size:23px;font-weight:800;padding:0 12px 26px;letter-spacing:-.7px}.brand small{display:block;color:#a7c1b3;font-size:12px;letter-spacing:0;font-weight:400;margin-top:4px}.menutoggle{display:none;background:#355b49;color:#fff;border:0;border-radius:8px;padding:8px 12px;font-weight:700;cursor:pointer}nav a{display:block;padding:11px 12px;border-radius:8px;color:#cfdfd6;margin:2px 0}nav a:hover,nav .active{background:#355b49;color:#fff}main{margin-left:240px;padding:24px 24px;max-width:calc(100vw - 240px);min-width:0;overflow-x:hidden}header{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:24px;flex-wrap:wrap}h1{font-size:30px;letter-spacing:-1px;margin:0}h2{font-size:19px;margin:0 0 16px}h3{font-size:16px}.muted,small{color:#647869}.panel,.metric{background:#fff;border:1px solid #dce5dc;border-radius:14px;padding:20px;box-shadow:0 3px 12px #173b3008;margin-bottom:20px;min-width:0}.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px}.metric strong{display:block;font-size:25px;margin-top:9px;letter-spacing:-.6px}.metric{border-top:4px solid #48805c}form.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:14px;align-items:end}form.grid>*{min-width:0}form.filterbar{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;align-items:end;background:#f7faf6;border:1px solid #dce5dc;border-radius:10px;padding:12px;margin-bottom:14px}label{display:grid;font-size:13px;font-weight:650;gap:6px;min-width:0}label.chk{display:flex;align-items:center;gap:8px;min-height:40px}label.chk input{width:auto;min-height:auto}input,select,button{font:inherit;border-radius:8px;min-height:40px;padding:9px 11px}input,select{width:100%;border:1px solid #cbd8cb;background:#fbfcfa;color:#172d25}button,.btn{background:#246247;color:white;border:0;font-weight:650;cursor:pointer;border-radius:8px;padding:10px 14px;display:inline-block}button:hover,.btn:hover{background:#173e2c}button:disabled{opacity:.6;cursor:wait}.secondary{background:#e6eee5;color:#274435}.danger{background:#a74336}.tablewrap{overflow:auto}table{width:100%;border-collapse:collapse;text-align:left;white-space:nowrap;font-size:13px}th{background:#edf3eb;color:#496452;font-weight:700;padding:12px 10px}td{border-bottom:1px solid #e6ece6;padding:12px 10px}tr:last-child td{border-bottom:0}tr.totals td{background:#eef4ec;font-weight:750;border-top:2px solid #c9d8c9;color:#172d25}.note{background:#eaf4e9;border-left:4px solid #438058;padding:12px 16px;border-radius:8px;margin:0 0 20px}.error{background:#fbeae6;border-color:#b34b3a}.toast{position:fixed;top:20px;right:20px;z-index:200;display:flex;align-items:flex-start;gap:12px;width:min(410px,calc(100vw - 28px));background:#fff;color:#172d25;padding:14px 14px 18px;border-radius:14px;box-shadow:0 16px 40px rgba(23,45,37,.18),0 2px 8px rgba(0,0,0,.06);border:1px solid #d5e5d8;font-size:14px;overflow:hidden;animation:toastIn .28s cubic-bezier(.2,.8,.2,1)}.toast .tic{flex:0 0 32px;height:32px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:#e4f5ea;color:#1b6b3e;font-weight:800;font-size:16px}.toast .tbody{flex:1;min-width:0}.toast .tbody strong{display:block;font-size:13px;color:#1b6b3e;margin-bottom:2px;letter-spacing:.2px}.toast .tbody span{display:block;color:#274435;font-weight:500;line-height:1.35;word-break:break-word}.toast .tbar{position:absolute;left:0;bottom:0;height:3.5px;width:100%;background:#2d9d62;transform-origin:left;animation:toastBar 4.5s linear forwards}.toast.err{border-color:#f0c7c0}.toast.err .tic{background:#fbeae6;color:#b33025}.toast.err .tbody strong{color:#b33025}.toast.err .tbar{background:#c94032}.toast button{min-height:auto;padding:2px 7px;background:transparent;color:#7a8d80;font-size:18px;line-height:1;border-radius:6px}.toast button:hover{color:#172d25;background:#eef3ee}.toast.hide{opacity:0;transform:translateX(20px);transition:all .25s ease}@keyframes toastIn{from{opacity:0;transform:translateX(24px)}to{opacity:1;transform:translateX(0)}}@keyframes toastBar{from{transform:scaleX(1)}to{transform:scaleX(0)}}.m-red strong{color:#b33025}.m-green strong{color:#1b6b3e}.expgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px;align-items:end;margin-bottom:14px}.klist{display:grid;gap:8px}.krow{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:13px 15px;border:1px solid #dce5dc;border-radius:12px;background:#fff;transition:background .15s,border-color .15s}.krow:hover{background:#f5faf4;border-color:#9dc4a6}.kleft{display:flex;align-items:center;gap:12px;min-width:0}.kava{flex:0 0 42px;height:42px;border-radius:50%;background:#183b30;color:#fff;font-weight:800;font-size:15px;display:flex;align-items:center;justify-content:center}.kmeta{min-width:0}.kmeta b{display:block;font-size:15px;color:#172d25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.kmeta small{display:block;font-size:12px;color:#647869}.kright{text-align:right;flex-shrink:0}.kamt{font-size:17px;font-weight:800}.ksub{font-size:11px;font-weight:650;color:#647869}.khead{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;background:#183b30;color:#fff;padding:18px 20px;border-radius:14px;margin-bottom:16px}.khead .kava{background:#355b49;border:2px solid #a7c1b3}.khead b{color:#fff;font-size:19px}.khead small{color:#cfdfd6}.kbal{background:#fff;border:1px solid #dce5dc;border-radius:14px;padding:16px 20px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:18px}.kbal strong{font-size:26px}.kentry{display:grid;grid-template-columns:1fr 110px 110px auto;gap:10px;align-items:center;padding:12px 14px;border-bottom:1px solid #e6ece6}.kentry:last-child{border-bottom:0}.kchip{display:inline-block;background:#eef3ee;color:#496452;font-size:11px;font-weight:700;padding:2px 7px;border-radius:6px;margin-top:3px}.kred{background:#b33025!important}.kred:hover{background:#8f241b!important}.kgrn{background:#1b6b3e!important}.kgrn:hover{background:#14502e!important}@media(max-width:760px){.kentry{grid-template-columns:1fr 82px 82px;gap:6px}.kentry .kact{grid-column:1/-1}}.status{font-weight:650;color:#246247}.warning{color:#a25022}.st-red{color:#b33025;font-weight:750;background:#fbeae6;padding:3px 8px;border-radius:6px;display:inline-block}.st-green{color:#1b6b3e;font-weight:750;background:#eaf4e9;padding:3px 8px;border-radius:6px;display:inline-block}.inline{display:flex;gap:8px;align-items:center}.inline input{min-width:130px}.pctbox{display:flex;align-items:stretch;border:1px solid #cbd8cb;border-radius:8px;background:#fbfcfa;overflow:hidden}.pctbox input{border:0;border-radius:0;background:transparent}.pctbox span{display:flex;align-items:center;padding:0 12px;background:#edf3eb;color:#274435;font-weight:750;border-left:1px solid #cbd8cb}.pwbox{display:flex;align-items:stretch;border:1px solid #cbd8cb;border-radius:8px;background:#fbfcfa;overflow:hidden}.pwbox input{border:0;border-radius:0;background:transparent;flex:1;min-width:0}.pwbox button.eye{width:auto!important;min-height:40px;padding:0 12px;background:transparent;color:#496452;border:0;border-left:1px solid #e1eae1;border-radius:0;display:flex;align-items:center;justify-content:center;cursor:pointer}.pwbox button.eye:hover{background:#edf3eb;color:#173e2c}.login{width:100%;max-width:420px;margin:0 auto}.login .panel{background:rgba(255,255,255,.96);backdrop-filter:blur(6px);border:1px solid #e5d4b7;box-shadow:0 20px 50px rgba(0,0,0,.35);padding:28px}.login main{margin:0;padding:0}.login label{margin-bottom:15px}.login button{width:100%}.actions{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}.summary{background:#eaf4e9;border-radius:8px;padding:10px;align-self:stretch;color:#21492f;font-weight:650}.totalsbar{display:flex;flex-wrap:wrap;gap:14px;background:#f4f8f3;border:1px solid #dce5dc;border-radius:8px;padding:10px 14px;margin-bottom:12px;font-size:13px}.totalsbar span b{color:#172d25}.pager{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-top:12px;font-size:13px}.pager .pages{display:flex;gap:6px;flex-wrap:wrap}.pager .btn{padding:6px 11px;min-height:auto;font-size:13px}.lotpicker{position:relative}.lotbtn{width:100%;text-align:left;background:#eaf4e9;color:#173e2c;border:1px solid #b8d3be;display:flex;justify-content:space-between;align-items:center}.lotbtn:hover{background:#dcebdd}.lotmenu{display:none;position:absolute;left:0;right:0;top:100%;margin-top:4px;background:#fff;border:1px solid #cbd8cb;border-radius:10px;box-shadow:0 10px 26px #0002;z-index:40;padding:8px}.lotmenu.open{display:block}.lotlist{max-height:230px;overflow:auto;margin-top:6px;display:grid;gap:3px}.lotopt{padding:7px 10px;border-radius:6px;font-size:13px;font-weight:600;display:flex;justify-content:space-between}.lotopt.avail{background:#eaf4e9;color:#1e563b;cursor:pointer}.lotopt.avail:hover{background:#d4ead4}.lotopt.prod{background:#fbeae6;color:#a74336;cursor:not-allowed;opacity:.88}.lotopt.sel{outline:2px solid #246247}.bar{height:10px;background:#e6eee5;border-radius:20px;overflow:hidden}.bar i{display:block;height:100%;background:#548569}.footer{font-size:12px;color:#839184;padding:20px 0}.logout{margin-top:20px}.logout button{background:#355b49;width:100%}@media(max-width:760px){aside{position:sticky;top:0;width:100%;padding:10px 14px;box-shadow:0 2px 10px rgba(0,0,0,.18)}.brand{padding:0;font-size:19px}.brand small{display:none}.menutoggle{display:inline-flex;align-items:center;gap:6px}aside nav,aside .logout{display:none}aside.open nav{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:12px}aside.open .logout{display:block;margin:10px 0 4px}nav a{white-space:normal;text-align:center;font-size:13px;padding:10px 8px;background:#244b3d}nav a.active{background:#48805c}main{margin:0;padding:16px 12px;max-width:100%}h1{font-size:22px}.metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.metric{padding:14px}.metric strong{font-size:20px}form.grid{grid-template-columns:1fr}.panel{padding:14px}}@media print{aside,.actions,form,button,header .muted,.pager{display:none}main{margin:0;padding:0}.panel{box-shadow:none}}"""
 JS="""function calc(){let f=document.querySelector('[data-calc]');if(!f)return;let n=k=>Number(f.elements[k]?.value||0);if(f.dataset.calc==='purchase'){let t=n('weight')*n('rate')+n('transport');f.querySelector('.summary').textContent='Total ₹'+t.toLocaleString('en-IN',{maximumFractionDigits:2})+'  ·  Due ₹'+(t-n('payment')).toLocaleString('en-IN',{maximumFractionDigits:2});}if(f.dataset.calc==='sale'||f.dataset.calc==='quote'){let o=f.elements.lot?.selectedOptions[0];let u=f.elements.unit?.value||'kg';let stockQtl=o?.dataset[f.elements.product.value];let t=n('weight')*n('rate');let pre='';if(stockQtl!==undefined){let sVal=u==='kg'?(Number(stockQtl)*100):Number(stockQtl);pre='Available '+sVal.toLocaleString('en-IN',{maximumFractionDigits:3})+' '+u.toUpperCase()+'  ·  ';}f.querySelector('.summary').textContent=pre+'Total ₹'+t.toLocaleString('en-IN',{maximumFractionDigits:2})+(f.elements.payment?'  ·  Due ₹'+(t-n('payment')).toLocaleString('en-IN',{maximumFractionDigits:2}):'');}if(f.dataset.calc==='production'){let o=f.elements.transfer?.selectedOptions[0];let inp=Number(o?.dataset.weight||f.dataset.input||0);let t=['shingdana','fada','kacchi_mungfali','shells','soil','moisture','waste'].reduce((s,k)=>s+n(k),0);let rem=inp-t;f.querySelector('.summary').textContent='Input '+inp+' QTL  ·  Entered '+t.toFixed(5)+' QTL'+(rem>0?'  ·  '+rem.toFixed(5)+' QTL auto-added to wastage':'');}}
 function initLotPicker(){let p=document.querySelector('[data-lotpicker]');if(!p)return;let btn=p.querySelector('.lotbtn'),menu=p.querySelector('.lotmenu'),inp=p.querySelector('input[name="lot"]'),search=p.querySelector('.lotsearch'),opts=Array.from(p.querySelectorAll('.lotopt'));btn.addEventListener('click',()=>{menu.classList.toggle('open');if(menu.classList.contains('open'))search.focus();});search.addEventListener('input',()=>{let q=search.value.trim().toLowerCase();opts.forEach(o=>{o.style.display=o.dataset.label.toLowerCase().includes(q)?'flex':'none';});});opts.forEach(o=>{o.addEventListener('click',()=>{if(o.dataset.disabled==='1')return;inp.value=o.dataset.val;btn.querySelector('span').textContent=o.dataset.text;opts.forEach(x=>x.classList.remove('sel'));o.classList.add('sel');menu.classList.remove('open');});});document.addEventListener('click',e=>{if(!p.contains(e.target))menu.classList.remove('open');});}
 function initFilters(){document.querySelectorAll('form.filterbar').forEach(f=>{f.querySelectorAll('select,input[type="date"]').forEach(el=>el.addEventListener('change',()=>f.submit()));});}
@@ -927,59 +959,121 @@ def render(c,page,user,csrf,q=None):
         if is_admin: pf_row.append('')
         body+=panel('Payment history',filter_bar(c,'ledger',fp,show_lot=False,party_label='Type / Note / User')+totals_bar([('Payments',total),('Total Amount',money(tot_pay))])+table(p_headers,p_data,pf_row)+pager_html('ledger',fp,p,pages,total))
     elif page=='staff':
-        all_st=rows(c,'SELECT * FROM staff_ledger ORDER BY amount DESC, day DESC, id DESC')
-        staff_meta={}
-        for r in all_st:
-            k=r['staff_name'].strip()
-            if k not in staff_meta:
-                staff_meta[k]={'phone':r['phone'],'email':r['email']}
+        person_id=int(get(q,'person')) if get(q,'person').isdigit() else None
+        all_acc=rows(c,'SELECT * FROM staff_accounts ORDER BY name')
+        all_st=rows(c,'SELECT * FROM staff_ledger ORDER BY day ASC, id ASC')
+        if person_id:
+            acc=select_record(c,'staff_accounts',person_id)
+            p_entries=[r for r in all_st if r['staff_name'].strip().lower()==acc['name'].strip().lower()]
+            run_bal=0; with_bal=[]
+            for r in p_entries:
+                run_bal += r['amount'] if r['kind']=='received' else -r['amount']
+                with_bal.append((r,run_bal))
+            with_bal.reverse()
+            tot_rec=sum(r['amount'] for r in p_entries if r['kind']=='received')
+            tot_paid=sum(r['amount'] for r in p_entries if r['kind']=='paid')
+            net_bal=tot_rec-tot_paid
+            inits=''.join(w[0] for w in acc['name'].split()[:2]).upper() or '?'
+            info_parts=[x for x in (esc(acc['phone']),esc(acc['email']),esc(acc['address'])) if x]
+            digits=re.sub(r'\D','',acc['phone'])
+            wa_num=('91'+digits) if len(digits)==10 else digits
+            wa_msg=urlencode({'text':f"Hello {acc['name']}, your Groundnut ERP Khata pending balance is {money_pdf(abs(net_bal))}. Thank you."})
+            wa_btn=f'<a class="btn" style="background:#25a244" target="_blank" href="https://wa.me/{wa_num}?{wa_msg}">WhatsApp Reminder</a>' if digits else ''
+            sms_btn=f'<a class="btn secondary" href="sms:{esc(acc["phone"])}?body={wa_msg[5:]}">SMS Reminder</a>' if digits else ''
+            csv_btn=f'<a class="btn secondary" href="/export?name=staff_person&person={acc["id"]}">Download CSV</a>'
+            edit_acc_btn=f'<a class="btn secondary" href="/staff?person={acc["id"]}&edit_acc=1">Edit Details</a>' if is_admin else ''
+            body+=f'<div class="actions"><a class="btn secondary" href="/staff">← All Staff</a>{wa_btn}{sms_btn}{csv_btn}{edit_acc_btn}</div>'
+            body+=f'<div class="khead"><div class="kleft"><div class="kava">{esc(inits)}</div><div class="kmeta"><b>{esc(acc["name"])}</b><small>{" · ".join(info_parts) or "No contact info"}</small></div></div></div>'
+            bal_cls='m-red' if net_bal>0 else ('m-green' if net_bal<0 else '')
+            bal_lbl='Pending to Pay' if net_bal>0 else ('Advance Paid / To Receive' if net_bal<0 else 'Settled')
+            body+=f'<div class="kbal"><div><small class="muted">{bal_lbl}</small><br><strong style="color:{"#b33025" if net_bal>0 else ("#1b6b3e" if net_bal<0 else "#172d25")}">{money(abs(net_bal))}</strong></div><div class="inline"><span class="st-red">Received: {money(tot_rec)}</span><span class="st-green">Paid: {money(tot_paid)}</span></div></div>'
+            if is_admin and get(q,'edit_acc')=='1':
+                body+=panel('Edit staff details',form('edit_staff_account',csrf,hidden('id',acc['id'])+hidden('return_person',acc['id'])+field('staff_name','Staff name','text',acc['name'])+phone_field(acc['phone'],'Staff phone')+field('email','Email (optional)','email',acc['email'],req=False)+field('address','Address (optional)','text',acc['address'],req=False)+f'<a class="btn secondary" href="/staff?person={acc["id"]}">Cancel</a>','Save details'))
+            if edit_id:
+                er=select_record(c,'staff_ledger',edit_id)
+                body+=panel(f'Edit entry #{er["id"]}',form('edit_staff_entry',csrf,hidden('id',er['id'])+hidden('return_person',acc['id'])+dt(er['day'])+hidden('staff_name',acc['name'])+hidden('phone',acc['phone'])+hidden('email',acc['email'])+sel('kind','Type',[('received','Received',''),('paid','Send / Paid','')],er['kind'])+field('amount','Amount (₹)','number',rupees_str(er['amount']))+field('note','Note / Reason','text',er['note'],req=False)+f'<a class="btn secondary" href="/staff?person={acc["id"]}">Cancel</a>','Save changes'))
+            st_in=hidden('return_person',acc['id'])+hidden('staff_name',acc['name'])+hidden('phone',acc['phone'])+hidden('email',acc['email'])+dt()+field('amount','Amount (₹)','number','')+field('note','Note / Reason','text','',req=False,extra='placeholder="e.g. Salary, Advance, Online"')
+            btn_pair='<button type="submit" name="kind" value="received" class="kred">Received ₹</button><button type="submit" name="kind" value="paid" class="kgrn">Send / Paid ₹</button>'
+            body+=panel('Add entry for '+acc['name'],f'<form method="post" action="/action" autocomplete="off" class="grid">{hidden("csrf",csrf)}{hidden("submit_token",secrets.token_urlsafe(16))}{hidden("op","staff_entry")}{st_in}<div class="inline">{btn_pair}</div></form>')
+            flt_wb=[(r,rb) for r,rb in with_bal if (not fp['f_from'] or r['day']>=fp['f_from']) and (not fp['f_to'] or r['day']<=fp['f_to']) and (not fp['f_product'] or r['kind']==fp['f_product']) and (not fp['f_party'] or fp['f_party'].lower() in (r['note'] or '').lower())]
+            page_wb,ep,epages,etotal=paginate(flt_wb,fp['p'])
+            f_bar=(f'<form method="get" action="/staff" class="filterbar">{hidden("person",acc["id"])}'
+                   f'<label>From date<input type="date" name="f_from" value="{esc(fp["f_from"])}"></label>'
+                   f'<label>To date<input type="date" name="f_to" value="{esc(fp["f_to"])}"></label>'
+                   f'<label>Note search<input type="search" name="f_party" value="{esc(fp["f_party"])}" placeholder="Search note..."></label>'
+                   f'<label>Type<select name="f_product"><option value="">All</option><option value="received"{" selected" if fp["f_product"]=="received" else ""}>Received</option><option value="paid"{" selected" if fp["f_product"]=="paid" else ""}>Send / Paid</option></select></label>'
+                   f'<div class="inline"><button type="submit">Filter</button><a class="btn secondary" href="/staff?person={acc["id"]}">Reset</a></div></form>')
+            rows_html=''
+            if page_wb:
+                rows_html='<div class="kentry" style="background:#edf3eb;font-size:12px;font-weight:750;color:#496452"><div>ENTRIES</div><div style="text-align:right">RECEIVED</div><div style="text-align:right">PAID / SENT</div><div></div></div>'
+                for r,rb in page_wb:
+                    rec_h='<span class="st-red">'+money(r['amount'])+'</span>' if r['kind']=='received' else ''
+                    paid_h='<span class="st-green">'+money(r['amount'])+'</span>' if r['kind']=='paid' else ''
+                    ed=f'<a class="btn secondary" style="padding:5px 10px;font-size:12px" href="/staff?person={acc["id"]}&edit={r["id"]}">Edit</a>' if is_admin else ''
+                    rows_html+=f'<div class="kentry"><div><b>{esc(r["note"] or ("Received" if r["kind"]=="received" else "Paid / Sent"))}</b><br><small>{esc(r["day"])}</small><br><span class="kchip">Bal. {money(abs(rb))}</span></div><div style="text-align:right">{rec_h}</div><div style="text-align:right">{paid_h}</div><div class="kact">{ed}</div></div>'
             else:
-                if not staff_meta[k]['phone'] and r['phone']: staff_meta[k]['phone']=r['phone']
-                if not staff_meta[k]['email'] and r['email']: staff_meta[k]['email']=r['email']
-        pick_opts=['<option value="">+ Add new staff member</option>']+[
-            f'<option value="{esc(n)}" data-phone="{esc(m["phone"])}" data-email="{esc(m["email"])}">{esc(n)}{(" · "+esc(m["phone"])) if m["phone"] else ""}</option>'
-            for n,m in sorted(staff_meta.items(),key=lambda kv:kv[0].lower())
-        ]
-        pick_sel=f'<label>Existing staff (quick select)<select id="staff_pick">{"".join(pick_opts)}</select></label>'
-        if edit_id:
-            r=select_record(c,'staff_ledger',edit_id)
-            body+=panel(f'Edit staff entry #{r["id"]}',form('edit_staff_entry',csrf,hidden('id',r['id'])+dt(r['day'])+field('staff_name','Staff name','text',r['staff_name'])+phone_field(r['phone'],'Staff phone')+field('email','Email (optional)','email',r['email'],req=False)+sel('kind','Type',[('received','Received',''),('paid','Send / Paid','')],r['kind'])+field('amount','Amount (₹)','number',rupees_str(r['amount']))+field('note','Note / Salary / Reference','text',r['note'],req=False)+'<a class="btn secondary" href="/staff">Cancel</a>','Save changes'))
-        type_opts=[('received','Received',''),('paid','Send / Paid','')]
-        body+=panel('Add staff entry / स्टाफ एंट्री',form('staff_entry',csrf,dt()+pick_sel+field('staff_name','Staff name','text','',extra='placeholder="Enter staff name"')+phone_field('','Staff phone')+field('email','Email (optional)','email','',req=False)+sel('kind','Type',type_opts,'paid')+field('amount','Amount (₹)','number','')+field('note','Note / Salary / Reference','text','',req=False,extra='placeholder="e.g. Salary, Advance, Online"'),'Save entry'))
-        flt_st=apply_filters(all_st,fp,lot_key=None,party_keys=('staff_name','phone','email','note'),prod_key='kind')
-        tot_rec=sum(r['amount'] for r in flt_st if r['kind']=='received')
-        tot_paid=sum(r['amount'] for r in flt_st if r['kind']=='paid')
-        net_bal=tot_rec-tot_paid
-        f_type_opts=[('', 'All types'),('received','Received'),('paid','Send / Paid')]
-        s_topts=''.join(f'<option value="{esc(v)}"{" selected" if v==fp["f_product"] else ""}>{esc(t)}</option>' for v,t in f_type_opts)
-        st_fbar=(f'<form method="get" action="/staff" class="filterbar">'
-                 f'<label>From date<input type="date" name="f_from" value="{esc(fp["f_from"])}"></label>'
-                 f'<label>To date<input type="date" name="f_to" value="{esc(fp["f_to"])}"></label>'
-                 f'<label>Staff name / Phone / Note<input type="search" name="f_party" value="{esc(fp["f_party"])}" placeholder="Type to filter..."></label>'
-                 f'<label>Type<select name="f_product">{s_topts}</select></label>'
-                 f'<div class="inline"><button type="submit">Filter</button><a class="btn secondary" href="/staff">Reset</a></div></form>')
-        net_cls='m-red' if net_bal>0 else ('m-green' if net_bal<0 else '')
-        body+=(f'<div class="metrics">'
-               f'<div class="metric"><span class="muted">Staff count</span><strong>{len(staff_meta)}</strong></div>'
-               f'<div class="metric m-red"><span class="muted">Total Received</span><strong>{esc(money(tot_rec))}</strong></div>'
-               f'<div class="metric m-green"><span class="muted">Total Paid / Sent</span><strong>{esc(money(tot_paid))}</strong></div>'
-               f'<div class="metric {net_cls}"><span class="muted">Net Balance</span><strong>{esc(money(abs(net_bal)))}</strong></div>'
-               f'</div>')
-        page_en,ep,epages,etotal=paginate(flt_st,fp['p'])
-        e_headers=['Date','Staff Name','Contact','Note','Received','Paid / Sent']
-        if is_admin: e_headers.append('Actions')
-        e_rows=[]
-        for r in page_en:
-            contact=esc(r['phone'] or '-')+(f'<br><small>{esc(r["email"])}</small>' if r['email'] else '')
-            rec_cell='<span class="st-red">'+money(r['amount'])+'</span>' if r['kind']=='received' else ''
-            paid_cell='<span class="st-green">'+money(r['amount'])+'</span>' if r['kind']=='paid' else ''
-            row=[r['day'],esc(r['staff_name']),contact,esc(r['note'] or '-'),rec_cell,paid_cell]
-            if is_admin: row.append(edit_btn('staff',r['id']))
-            e_rows.append(row)
-        e_foot=['Total ('+str(etotal)+')','','','','<span class="st-red">'+money(tot_rec)+'</span>','<span class="st-green">'+money(tot_paid)+'</span>']
-        if is_admin: e_foot.append('')
-        tbar_st=totals_bar([('Entries',etotal),('Received',money(tot_rec)),('Paid / Sent',money(tot_paid))])
-        body+=panel('Staff ledger',st_fbar+tbar_st+table(e_headers,e_rows,e_foot)+pager_html('staff',fp,ep,epages,etotal,'p'))
+                rows_html='<p class="muted">No entries yet for '+esc(acc['name'])+'.</p>'
+            p_fp={**fp,'person':str(acc['id'])}
+            body+=panel(f'{acc["name"]} — Transaction history',f_bar+rows_html+pager_html('staff',p_fp,ep,epages,etotal,'p'))
+        else:
+            range_mode=get(q,'range')
+            today_d=today_date()
+            from_d=fp['f_from']; to_d=fp['f_to']
+            if range_mode=='daily': from_d=to_d=today_d.isoformat()
+            elif range_mode=='weekly':
+                from datetime import timedelta
+                from_d=(today_d-timedelta(days=6)).isoformat(); to_d=today_d.isoformat()
+            elif range_mode=='monthly':
+                from_d=today_d.replace(day=1).isoformat(); to_d=today_d.isoformat()
+            st_in_range=[r for r in all_st if (not from_d or r['day']>=from_d) and (not to_d or r['day']<=to_d)]
+            agg={}
+            for r in st_in_range:
+                k=r['staff_name'].strip().lower()
+                a_st=agg.setdefault(k,[0,0,r['day']])
+                if r['kind']=='received': a_st[0]+=r['amount']
+                else: a_st[1]+=r['amount']
+                if r['day']>a_st[2]: a_st[2]=r['day']
+            tot_rec=sum(v[0] for v in agg.values())
+            tot_paid=sum(v[1] for v in agg.values())
+            net_bal=tot_rec-tot_paid
+            cards=[]
+            for acc in all_acc:
+                k=acc['name'].strip().lower()
+                if fp['f_party']:
+                    hay=f'{acc["name"]} {acc["phone"]} {acc["email"]} {acc["address"]}'.lower()
+                    if fp['f_party'].lower() not in hay: continue
+                rec_v,paid_v,last_d=agg.get(k,[0,0,''])
+                bal=rec_v-paid_v
+                cards.append((acc,rec_v,paid_v,bal,last_d))
+            cards.sort(key=lambda x:(abs(x[3])==0,-abs(x[3]),-(x[1]+x[2]),x[0]['name'].lower()))
+            body+=(f'<div class="metrics">'
+                   f'<div class="metric"><span class="muted">Staff Accounts</span><strong>{len(all_acc)}</strong></div>'
+                   f'<div class="metric m-red"><span class="muted">Total Received</span><strong>{esc(money(tot_rec))}</strong></div>'
+                   f'<div class="metric m-green"><span class="muted">Total Paid / Sent</span><strong>{esc(money(tot_paid))}</strong></div>'
+                   f'<div class="metric {"m-red" if net_bal>0 else ("m-green" if net_bal<0 else "")}"><span class="muted">Net Balance</span><strong>{esc(money(abs(net_bal)))}</strong></div>'
+                   f'</div>')
+            body+=panel('Add new staff account / नया स्टाफ खाता',form('staff_account',csrf,field('staff_name','Staff name')+phone_field('','Staff phone')+field('email','Email (optional)','email','',req=False)+field('address','Address (optional)','text','',req=False),'Create Khata'))
+            r_links=''.join(f'<a class="btn {"" if range_mode==rv else "secondary"}" href="/staff{("?range="+rv) if rv else ""}">{rl}</a>' for rv,rl in [('','All Time'),('daily','Daily'),('weekly','Weekly'),('monthly','Monthly')])
+            s_bar=(f'<div class="actions">{r_links}<a class="btn secondary" href="/export?name=staff">Download All CSV</a></div>'
+                   f'<form method="get" action="/staff" class="filterbar">'
+                   f'<label>Search name / phone<input type="search" name="f_party" value="{esc(fp["f_party"])}" placeholder="Search staff..."></label>'
+                   f'<label>From date<input type="date" name="f_from" value="{esc(fp["f_from"])}"></label>'
+                   f'<label>To date<input type="date" name="f_to" value="{esc(fp["f_to"])}"></label>'
+                   f'<div class="inline"><button type="submit">Filter</button><a class="btn secondary" href="/staff">Reset</a></div></form>')
+            page_cards,sp,spages,stotal=paginate(cards,fp['p'])
+            list_html=''
+            if page_cards:
+                rows_c=[]
+                for acc,rv,pv,bal,ld in page_cards:
+                    inits=''.join(w[0] for w in acc['name'].split()[:2]).upper() or '?'
+                    col='#b33025' if bal>0 else ('#1b6b3e' if bal<0 else '#647869')
+                    lbl='Pending' if bal>0 else ('Advance' if bal<0 else 'Settled')
+                    sub_info=' · '.join(x for x in (esc(acc['phone']),f'Last: {ld}' if ld else 'No entries yet') if x)
+                    rows_c.append(f'<a class="krow" href="/staff?person={acc["id"]}"><div class="kleft"><div class="kava">{esc(inits)}</div><div class="kmeta"><b>{esc(acc["name"])}</b><small>{sub_info}</small></div></div><div class="kright"><div class="kamt" style="color:{col}">{money(abs(bal))}</div><div class="ksub" style="color:{col}">{lbl}</div></div></a>')
+                list_html=f'<div class="klist">{"".join(rows_c)}</div>'
+            else:
+                list_html='<p class="muted">No staff accounts yet. Create one above to start its Khata.</p>'
+            body+=panel('Staff Khata book (click any name to open ledger)',s_bar+list_html+pager_html('staff',fp,sp,spages,stotal,'p'))
     elif page=='reports':
         rr=[r for r in report_rows(c) if not fp['f_lot'] or str(r[0])==fp['f_lot']]
         rr.sort(key=lambda r:(r[4]==0,-r[4],-r[1],r[0]))
@@ -1183,6 +1277,19 @@ def export(c,name,user,lot_filter=None,client_filter=''):
         if cfl: rs=[r for r in rs if r['staff_name'].strip().lower()==cfl]
         data=[[r['id'],r['day'],r['staff_name'],r['phone'],r['email'],r['kind'],rs_n(r['amount']),r['note'],r['actor']] for r in rs]
         suffix=f'-{slug}' if slug else ''
+    elif name=='staff_person':
+        pid=int(lot_filter) if lot_filter and str(lot_filter).isdigit() else None
+        if not pid: raise ValueError('Select a staff account.')
+        acc=select_record(c,'staff_accounts',pid)
+        heads=['entry_id','date','type','amount_rupees','running_balance_rupees','note']
+        data=[]; rb=0
+        for r in rows(c,'SELECT * FROM staff_ledger WHERE LOWER(staff_name)=LOWER(?) ORDER BY day ASC, id ASC',(acc['name'],)):
+            rb += r['amount'] if r['kind']=='received' else -r['amount']
+            data.append([r['id'],r['day'],r['kind'],rs_n(r['amount']),rs_n(rb),r['note']])
+        slug_p=re.sub(r'[^a-zA-Z0-9_-]+','-',acc['name']).strip('-')[:40] or 'staff'
+        def safe_s(v): return "'"+v if isinstance(v,str) and v.lstrip().startswith(('=','+','-','@','\t','\r')) else v
+        s=io.StringIO(); w=csv.writer(s); w.writerow(heads); w.writerows([safe_s(v) for v in r] for r in data)
+        return s.getvalue().encode('utf-8-sig'),'text/csv; charset=utf-8',f'{slug_p}-khata.csv'
     elif name=='client_complete':
         if not cfl: raise ValueError('Select a client first.')
         def safe_c(v): return "'"+v if isinstance(v,str) and v.lstrip().startswith(('=','+','-','@','\t','\r')) else v
@@ -1309,7 +1416,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             with connect() as c:
                 if page=='export':
-                    payload,ctype,fname=export(c,get(q,'name'),s,get(q,'lot'),get(q,'client'))
+                    payload,ctype,fname=export(c,get(q,'name'),s,get(q,'person') or get(q,'lot'),get(q,'client'))
                     return self.output(payload,ctype=ctype,extra=[('Content-Disposition',f'attachment; filename="{fname}"')])
                 if page=='invoice': return self.output(layout('Invoice',invoice(c,int(get(q,'id'))),s,s['csrf']))
                 if page=='quote': return self.output(layout('Quote',quote_view(c,int(get(q,'id'))),s,s['csrf']))
@@ -1335,21 +1442,23 @@ class Handler(BaseHTTPRequestHandler):
             if u.path=='/logout':
                 SESSIONS.pop(token,None); return self.redirect('/',[('Set-Cookie','erp=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/')])
             if u.path!='/action': return self.output('Not found',404)
-            dest={'purchase':'purchase','edit_purchase':'purchase','transfer':'raw','edit_transfer':'raw','production':'production','edit_production':'production','stock':'production','sale':'sales','edit_sale':'sales','void':'sales','payment':'ledger','edit_payment':'ledger','quote':'quotes','edit_quote':'quotes','send_quote':'quotes','staff_entry':'staff','edit_staff_entry':'staff','user':'admin','change_password':'admin'}.get(get(f,'op'),'dashboard')
+            dest={'purchase':'purchase','edit_purchase':'purchase','transfer':'raw','edit_transfer':'raw','production':'production','edit_production':'production','stock':'production','sale':'sales','edit_sale':'sales','void':'sales','payment':'ledger','edit_payment':'ledger','quote':'quotes','edit_quote':'quotes','send_quote':'quotes','staff_account':'staff','edit_staff_account':'staff','staff_entry':'staff','edit_staff_entry':'staff','user':'admin','change_password':'admin'}.get(get(f,'op'),'dashboard')
+            rp=get(f,'return_person')
+            extra_rp={'person':rp} if rp.isdigit() else {}
             stoken=get(f,'submit_token')
             used=s.setdefault('used_tokens',set())
             if stoken:
                 if stoken in used:
-                    return self.redirect('/'+dest+'?'+urlencode({'msg':'Already submitted; duplicate request ignored.'}))
+                    return self.redirect('/'+dest+'?'+urlencode({**extra_rp,'msg':'Already submitted; duplicate request ignored.'}))
                 if len(used)>500: used.clear()
                 used.add(stoken)
             try:
                 with connect() as c:
                     c.execute('BEGIN IMMEDIATE'); msg=action(c,f,s)
-                return self.redirect('/'+dest+'?'+urlencode({'msg':msg}))
+                return self.redirect('/'+dest+'?'+urlencode({**extra_rp,'msg':msg}))
             except (ValueError,*INTEGRITY_ERRORS,OverflowError,OSError,smtplib.SMTPException) as e:
                 if stoken: used.discard(stoken)
-                return self.redirect('/'+dest+'?'+urlencode({'msg':str(e),'error':'1'}))
+                return self.redirect('/'+dest+'?'+urlencode({**extra_rp,'msg':str(e),'error':'1'}))
         except (ValueError,UnicodeError,cookies.CookieError): return self.output('Invalid request',400)
 
 if __name__=='__main__':
