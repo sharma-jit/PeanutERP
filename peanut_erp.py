@@ -1242,24 +1242,29 @@ def export(c,name,user,lot_filter=None,client_filter=''):
         heads=['purchase_no','lot','date','supplier','material','dana_pct','weight_qtl','weight_kg','unit','rate_rupees','material_cost_rupees','transport_rupees','total_rupees','actor']
         rs=rows(c,'SELECT * FROM purchases WHERE lot=? ORDER BY id',(lf,)) if lf else rows(c,'SELECT * FROM purchases ORDER BY id')
         if cfl: rs=[r for r in rs if r['supplier'].strip().lower()==cfl]
+        rs.sort(key=lambda r:(r['total']==0,-r['total'],-r['grams'],-r['id']))
         data=[[purchase_no(r['id']),lotno(r['lot']),r['day'],r['supplier'],r['material'],(r['dana_pct']+'%') if r['dana_pct'] else '',qtl_n(r['grams']),kg_n(r['grams']),r['unit'],rs_n(r['rate']),rs_n(r['base']),rs_n(r['transport']),rs_n(r['total']),r['actor']] for r in rs]
     elif name=='transfers':
         heads=['batch_no','lot','date','weight_qtl','weight_kg','machine','actor']
         rs=rows(c,'SELECT * FROM transfers WHERE lot=? ORDER BY id',(lf,)) if lf else rows(c,'SELECT * FROM transfers ORDER BY id')
+        rs.sort(key=lambda r:(r['grams']==0,-r['grams'],-r['id']))
         data=[[batch(r['id']),lotno(r['lot']),r['day'],qtl_n(r['grams']),kg_n(r['grams']),r['machine'],r['actor']] for r in rs]
     elif name=='production':
         heads=['batch_no','lot','date','shingdana_qtl','fada_qtl','small_peanuts_qtl','shells_qtl','soil_qtl','moisture_qtl','waste_qtl','expense_rupees','stocked_date','actor']
         rs=rows(c,'SELECT p.*,t.lot FROM production p JOIN transfers t ON t.id=p.transfer WHERE t.lot=? ORDER BY p.id',(lf,)) if lf else rows(c,'SELECT p.*,t.lot FROM production p JOIN transfers t ON t.id=p.transfer ORDER BY p.id')
+        rs.sort(key=lambda r:((r['shingdana']+r['fada']+r['kacchi_mungfali'])==0,-(r['shingdana']+r['fada']+r['kacchi_mungfali']),-r['expense'],-r['id']))
         data=[[batch(r['transfer']),lotno(r['lot']),r['day'],qtl_n(r['shingdana']),qtl_n(r['fada']),qtl_n(r['kacchi_mungfali']),qtl_n(r['shells']),qtl_n(r['soil']),qtl_n(r['moisture']),qtl_n(r['waste']),rs_n(r['expense']),r['stocked'] or '',r['actor']] for r in rs]
     elif name=='sales':
         heads=['invoice_no','lot','date','customer','phone','email','product','weight_qtl','weight_kg','rate_rupees_per_kg','total_rupees','initial_paid_rupees','status','reason','actor']
         rs=rows(c,'SELECT * FROM sales WHERE lot=? ORDER BY id',(lf,)) if lf else rows(c,'SELECT * FROM sales ORDER BY id')
         if cfl: rs=[r for r in rs if r['customer'].strip().lower()==cfl]
+        rs.sort(key=lambda r:(1 if r['voided'] else 0,r['total']==0,-r['total'],-r['grams'],-r['id']))
         data=[[inv(r['id']),lotno(r['lot']),r['day'],r['customer'],r['phone'],r['email'],PRODUCTS[r['product']],qtl_n(r['grams']),kg_n(r['grams']),rs_n(r['rate']),rs_n(r['total']),rs_n(r['initial_paid']),'Cancelled' if r['voided'] else 'Active',r['reason'] or '',r['actor']] for r in rs]
     elif name=='quotes':
         heads=['quote_no','lot','date','customer','phone','email','product','weight_qtl','weight_kg','rate_rupees_per_kg','total_rupees','status','sent_at','notes','actor']
         rs=rows(c,'SELECT * FROM quotes WHERE lot=? ORDER BY id',(lf,)) if lf else rows(c,'SELECT * FROM quotes ORDER BY id')
         if cfl: rs=[r for r in rs if r['customer'].strip().lower()==cfl]
+        rs.sort(key=lambda r:(r['total']==0,-r['total'],-r['grams'],-r['id']))
         data=[[quote_no(r['id']),lotno(r['lot']),r['day'],r['customer'],r['phone'],r['email'],PRODUCTS[r['product']],qtl_n(r['grams']),kg_n(r['grams']),rs_n(r['rate']),rs_n(r['total']),r['status'],r['sent_at'] or '',r['notes'],r['actor']] for r in rs]
     elif name=='payments':
         heads=['payment_id','date','kind','reference','amount_rupees','note','actor']
@@ -1270,23 +1275,28 @@ def export(c,name,user,lot_filter=None,client_filter=''):
             p_ids={r['id'] for r in ps if (not lf or r['lot']==lf) and (not cfl or r['supplier'].strip().lower()==cfl)}
             s_ids={r['id'] for r in ss if (not lf or r['lot']==lf) and (not cfl or r['customer'].strip().lower()==cfl)}
             rs=[r for r in rs if (r['kind']=='purchase' and r['ref'] in p_ids) or (r['kind']=='sale' and r['ref'] in s_ids)]
+        rs.sort(key=lambda r:(r['amount']==0,-r['amount'],-r['id']))
         data=[[r['id'],r['day'],r['kind'],purchase_no(r['ref']) if r['kind']=='purchase' else inv(r['ref']),rs_n(r['amount']),r['note'],r['actor']] for r in rs]
     elif name=='lots':
         heads=['lot_id','lot_no']
-        rs=rows(c,'SELECT id FROM lots WHERE id=? ORDER BY id',(lf,)) if lf else rows(c,'SELECT id FROM lots ORDER BY id')
+        rs=rows(c,'SELECT id FROM lots WHERE id=? ORDER BY id DESC',(lf,)) if lf else rows(c,'SELECT id FROM lots ORDER BY id DESC')
         data=[[r['id'],lotno(r['id'])] for r in rs]
     elif name=='stock':
         heads=['lot','raw_qtl','in_production_qtl','pending_stock_qtl','shingdana_qtl','fada_qtl','kacchi_mungfali_qtl']
         ls_sel=[l for l in all_lots(c) if not lf or l==lf]
-        data=[[lotno(l),raw(c,l)/100000,wip(c,l)/100000,pending(c,l)/100000,available(c,l,'shingdana')/100000,available(c,l,'fada')/100000,available(c,l,'kacchi_mungfali')/100000] for l in ls_sel]
+        st_rows=[(l,raw(c,l),wip(c,l),pending(c,l),available(c,l,'shingdana'),available(c,l,'fada'),available(c,l,'kacchi_mungfali')) for l in ls_sel]
+        st_rows.sort(key=lambda x:((x[1]+x[2]+x[3]+x[4]+x[5]+x[6])==0,-(x[4]+x[5]+x[6]),-x[1],x[0]))
+        data=[[lotno(l),rw/100000,wp/100000,pd/100000,sh/100000,fa/100000,km/100000] for l,rw,wp,pd,sh,fa,km in st_rows]
     elif name=='profit':
         heads=['lot','purchase_rupees','processing_rupees','sales_rupees','remaining_qtl','sales_less_cost_rupees','final_profit_rupees']
         rr=[r for r in report_rows(c) if not lf or r[0]==lf]
+        rr.sort(key=lambda r:(r[4]==0,-r[4],-r[1],r[0]))
         data=[[lotno(l),cost/100,exp/100,rev/100,rem/100000,diff/100,diff/100 if not rem else 'Open'] for l,cost,exp,rev,rem,diff in rr]
     elif name=='staff':
         heads=['entry_id','date','staff_name','phone','email','type','amount_rupees','note','actor']
         rs=rows(c,'SELECT * FROM staff_ledger ORDER BY amount DESC, day DESC, id DESC')
         if cfl: rs=[r for r in rs if r['staff_name'].strip().lower()==cfl]
+        rs.sort(key=lambda r:(r['amount']==0,-r['amount'],-r['id']))
         data=[[r['id'],r['day'],r['staff_name'],r['phone'],r['email'],r['kind'],rs_n(r['amount']),r['note'],r['actor']] for r in rs]
         suffix=f'-{slug}' if slug else ''
     elif name=='staff_person':
@@ -1298,6 +1308,7 @@ def export(c,name,user,lot_filter=None,client_filter=''):
         for r in rows(c,'SELECT * FROM staff_ledger WHERE LOWER(staff_name)=LOWER(?) ORDER BY day ASC, id ASC',(acc['name'],)):
             rb += r['amount'] if r['kind']=='paid' else -r['amount']
             data.append([r['id'],r['day'],r['kind'],rs_n(r['amount']),rs_n(rb),r['note']])
+        data.reverse()
         slug_p=re.sub(r'[^a-zA-Z0-9_-]+','-',acc['name']).strip('-')[:40] or 'staff'
         def safe_s(v): return "'"+v if isinstance(v,str) and v.lstrip().startswith(('=','+','-','@','\t','\r')) else v
         s=io.StringIO(); w=csv.writer(s); w.writerow(heads); w.writerows([safe_s(v) for v in r] for r in data)
@@ -1306,12 +1317,12 @@ def export(c,name,user,lot_filter=None,client_filter=''):
         if not cfl: raise ValueError('Select a client first.')
         def safe_c(v): return "'"+v if isinstance(v,str) and v.lstrip().startswith(('=','+','-','@','\t','\r')) else v
         s=io.StringIO(); w=csv.writer(s)
-        ps=[r for r in rows(c,'SELECT * FROM purchases ORDER BY id') if r['supplier'].strip().lower()==cfl]
-        ss=[r for r in rows(c,'SELECT * FROM sales ORDER BY id') if r['customer'].strip().lower()==cfl]
-        qs=[r for r in rows(c,'SELECT * FROM quotes ORDER BY id') if r['customer'].strip().lower()==cfl]
-        st=[r for r in rows(c,'SELECT * FROM staff_ledger ORDER BY amount DESC, day DESC, id DESC') if r['staff_name'].strip().lower()==cfl]
+        ps=sorted([r for r in rows(c,'SELECT * FROM purchases ORDER BY id') if r['supplier'].strip().lower()==cfl],key=lambda r:(r['total']==0,-r['total'],-r['grams'],-r['id']))
+        ss=sorted([r for r in rows(c,'SELECT * FROM sales ORDER BY id') if r['customer'].strip().lower()==cfl],key=lambda r:(1 if r['voided'] else 0,r['total']==0,-r['total'],-r['grams'],-r['id']))
+        qs=sorted([r for r in rows(c,'SELECT * FROM quotes ORDER BY id') if r['customer'].strip().lower()==cfl],key=lambda r:(r['total']==0,-r['total'],-r['grams'],-r['id']))
+        st=sorted([r for r in rows(c,'SELECT * FROM staff_ledger ORDER BY amount DESC, day DESC, id DESC') if r['staff_name'].strip().lower()==cfl],key=lambda r:(r['amount']==0,-r['amount'],-r['id']))
         p_ids={r['id'] for r in ps}; s_ids={r['id'] for r in ss}
-        pays=[r for r in rows(c,'SELECT * FROM payments ORDER BY id') if (r['kind']=='purchase' and r['ref'] in p_ids) or (r['kind']=='sale' and r['ref'] in s_ids)]
+        pays=sorted([r for r in rows(c,'SELECT * FROM payments ORDER BY id') if (r['kind']=='purchase' and r['ref'] in p_ids) or (r['kind']=='sale' and r['ref'] in s_ids)],key=lambda r:(r['amount']==0,-r['amount'],-r['id']))
         pur_tot=sum(r['total'] for r in ps); pur_paid=sum(r['amount'] for r in pays if r['kind']=='purchase')
         sal_tot=sum(r['total'] for r in ss if not r['voided']); sal_rec=sum(r['amount'] for r in pays if r['kind']=='sale')
         st_rec=sum(r['amount'] for r in st if r['kind']=='received'); st_paid=sum(r['amount'] for r in st if r['kind']=='paid')
@@ -1352,29 +1363,29 @@ def export(c,name,user,lot_filter=None,client_filter=''):
             w.writerow([cost/100,exp/100,rev/100,rem/100000,diff/100,diff/100 if not rem else 'Open'])
         w.writerow([]); w.writerow(['PURCHASES'])
         w.writerow(['purchase_no','date','supplier','material','dana_pct','weight_qtl','weight_kg','unit','rate_rupees','base_rupees','transport_rupees','total_rupees'])
-        for r in rows(c,'SELECT * FROM purchases WHERE lot=? ORDER BY id',(lf,)):
+        for r in rows(c,'SELECT * FROM purchases WHERE lot=? ORDER BY total DESC, grams DESC, id DESC',(lf,)):
             w.writerow([safe_c(x) for x in [purchase_no(r['id']),r['day'],r['supplier'],r['material'],(r['dana_pct']+'%') if r['dana_pct'] else '',qtl_n(r['grams']),kg_n(r['grams']),r['unit'],rs_n(r['rate']),rs_n(r['base']),rs_n(r['transport']),rs_n(r['total'])]])
         w.writerow([]); w.writerow(['TRANSFERS'])
         w.writerow(['batch_no','date','weight_qtl','weight_kg','machine'])
-        for r in rows(c,'SELECT * FROM transfers WHERE lot=? ORDER BY id',(lf,)):
+        for r in rows(c,'SELECT * FROM transfers WHERE lot=? ORDER BY grams DESC, id DESC',(lf,)):
             w.writerow([safe_c(x) for x in [batch(r['id']),r['day'],qtl_n(r['grams']),kg_n(r['grams']),r['machine']]])
         w.writerow([]); w.writerow(['PRODUCTION'])
         w.writerow(['batch_no','date','shingdana_qtl','fada_qtl','small_peanuts_qtl','shells_qtl','soil_qtl','moisture_qtl','waste_qtl','expense_rupees','stocked_date'])
-        for r in rows(c,'SELECT p.* FROM production p JOIN transfers t ON t.id=p.transfer WHERE t.lot=? ORDER BY p.id',(lf,)):
+        for r in sorted(rows(c,'SELECT p.* FROM production p JOIN transfers t ON t.id=p.transfer WHERE t.lot=? ORDER BY p.id',(lf,)),key=lambda r:((r['shingdana']+r['fada']+r['kacchi_mungfali'])==0,-(r['shingdana']+r['fada']+r['kacchi_mungfali']),-r['expense'],-r['id'])):
             w.writerow([safe_c(x) for x in [batch(r['transfer']),r['day'],qtl_n(r['shingdana']),qtl_n(r['fada']),qtl_n(r['kacchi_mungfali']),qtl_n(r['shells']),qtl_n(r['soil']),qtl_n(r['moisture']),qtl_n(r['waste']),rs_n(r['expense']),r['stocked'] or '']])
         w.writerow([]); w.writerow(['SALES'])
         w.writerow(['invoice_no','date','customer','phone','email','product','weight_qtl','weight_kg','rate_rupees_per_kg','total_rupees','status'])
-        for r in rows(c,'SELECT * FROM sales WHERE lot=? ORDER BY id',(lf,)):
+        for r in sorted(rows(c,'SELECT * FROM sales WHERE lot=? ORDER BY id',(lf,)),key=lambda r:(1 if r['voided'] else 0,r['total']==0,-r['total'],-r['grams'],-r['id'])):
             w.writerow([safe_c(x) for x in [inv(r['id']),r['day'],r['customer'],r['phone'],r['email'],PRODUCTS[r['product']],qtl_n(r['grams']),kg_n(r['grams']),rs_n(r['rate']),rs_n(r['total']),'Cancelled' if r['voided'] else 'Active']])
         w.writerow([]); w.writerow(['QUOTES'])
         w.writerow(['quote_no','date','customer','phone','email','product','weight_qtl','rate_rupees_per_kg','total_rupees','status'])
-        for r in rows(c,'SELECT * FROM quotes WHERE lot=? ORDER BY id',(lf,)):
+        for r in sorted(rows(c,'SELECT * FROM quotes WHERE lot=? ORDER BY id',(lf,)),key=lambda r:(r['total']==0,-r['total'],-r['grams'],-r['id'])):
             w.writerow([safe_c(x) for x in [quote_no(r['id']),r['day'],r['customer'],r['phone'],r['email'],PRODUCTS[r['product']],qtl_n(r['grams']),rs_n(r['rate']),rs_n(r['total']),r['status']]])
         w.writerow([]); w.writerow(['PAYMENTS'])
         w.writerow(['payment_id','date','kind','reference','amount_rupees','note'])
         p_ids={r['id'] for r in rows(c,'SELECT id FROM purchases WHERE lot=?',(lf,))}
         s_ids={r['id'] for r in rows(c,'SELECT id FROM sales WHERE lot=?',(lf,))}
-        for r in rows(c,'SELECT * FROM payments ORDER BY id'):
+        for r in rows(c,'SELECT * FROM payments ORDER BY amount DESC, id DESC'):
             if (r['kind']=='purchase' and r['ref'] in p_ids) or (r['kind']=='sale' and r['ref'] in s_ids):
                 w.writerow([safe_c(x) for x in [r['id'],r['day'],r['kind'],purchase_no(r['ref']) if r['kind']=='purchase' else inv(r['ref']),rs_n(r['amount']),r['note']]])
         w.writerow([]); w.writerow(['FINISHED GOODS STOCK'])
