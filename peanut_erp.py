@@ -952,7 +952,37 @@ def render(c,page,user,csrf,q=None):
     elif page=='ledger':
         p_info={r['id']:r for r in rows(c,'SELECT id,lot,supplier,total,day FROM purchases')}
         s_info={r['id']:r for r in rows(c,'SELECT id,lot,customer,total,day,voided FROM sales')}
-        def fmt_dt(r): return f"{r['day']} - {r['paid_at']}" if r['paid_at'] else r['day']
+        aud_pay={}
+        aud_init={}
+        for ar in rows(c,"SELECT stamp,action,detail FROM audit WHERE action IN ('payment','purchase','sale') ORDER BY id ASC"):
+            try:
+                utc_dt=datetime.strptime(str(ar['stamp'])[:19],'%Y-%m-%d %H:%M:%S').replace(tzinfo=timezone.utc)
+                ist_tm=utc_dt.astimezone(IST).strftime('%I:%M %p')
+            except Exception:
+                continue
+            if ar['action']=='payment':
+                aud_pay.setdefault(ar['detail'],[]).append(ist_tm)
+            elif ar['action'] in ('purchase','sale'):
+                key=ar['detail'].split(' / ')[0].strip()
+                aud_init[key]=ist_tm
+        pay_seen={}
+        pay_fallback={}
+        for pr in rows(c,'SELECT id,kind,ref,paid_at,note FROM payments ORDER BY id ASC'):
+            if pr['paid_at']:
+                pay_fallback[pr['id']]=pr['paid_at']
+            else:
+                if pr['note']=='Initial payment':
+                    rk=purchase_no(pr['ref']) if pr['kind']=='purchase' else inv(pr['ref'])
+                    if rk in aud_init: pay_fallback[pr['id']]=aud_init[rk]
+                else:
+                    ak=f"{pr['kind']} #{pr['ref']}"
+                    idx_a=pay_seen.get(ak,0)
+                    pay_seen[ak]=idx_a+1
+                    lst=aud_pay.get(ak,[])
+                    if idx_a<len(lst): pay_fallback[pr['id']]=lst[idx_a]
+        def fmt_dt(r):
+            tm=r['paid_at'] or pay_fallback.get(r['id'],'')
+            return f"{r['day']} - {tm}" if tm else r['day']
         def pay_party(r):
             if r['kind']=='purchase':
                 ref=p_info.get(r['ref'])
